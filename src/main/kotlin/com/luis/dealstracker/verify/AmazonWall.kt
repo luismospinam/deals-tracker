@@ -22,7 +22,7 @@ package com.luis.dealstracker.verify
  * non-browser request carries that address in an HTML comment, with no CAPTCHA wording at all.
  * Confirmed on 2026-09-17, on the third consecutive request from this machine.
  */
-internal fun botWallMarkers(html: String): List<String> = listOf(
+internal fun botWallMarkers(html: String): List<String> = if (looksNotFound(html)) emptyList() else listOf(
     "Click the button below to continue shopping",
     // NOT a bare "Continue shopping". That phrase occurs in the hidden markup of ordinary
     // product pages, so it flagged pages that were loading perfectly well -- and because
@@ -50,3 +50,19 @@ internal fun botWallMarkers(html: String): List<String> = listOf(
     "cs_503",
     "dogsofamazon",
 ).filter { html.contains(it, ignoreCase = true) }
+
+/**
+ * Amazon's "Page Not Found": the listing was removed. Not a wall, so nobody can clear it.
+ *
+ * It shares the dog illustration (`dogsofamazon`) with the 503 refusal page above, so without this check a
+ * removed product read as "Amazon wants a person": on 2026-11-19 B0H3PGCDSG paused the queue six times in a
+ * row, each time "cleared" by the probe and hit again on the retry. The 503 page says "something went wrong
+ * on our end"; this one says "we couldn't find that page" (as the image's alt text) and is titled so.
+ */
+internal fun looksNotFound(html: String): Boolean = NOT_FOUND_MARKERS.any { html.contains(it, ignoreCase = true) }
+
+private val NOT_FOUND_MARKERS = listOf(
+    "<title>Page Not Found</title>",
+    "couldn't find that page",
+    "couldn\u2019t find that page",
+)

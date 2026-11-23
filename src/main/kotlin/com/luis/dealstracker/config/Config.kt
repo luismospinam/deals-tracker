@@ -117,11 +117,10 @@ data class Defaults(
      */
     val coShippingPollBatch: Int = 20,
     /**
-     * How long an automatic run waits for a human to clear an Amazon wall before giving up.
+     * How long the Verify button waits for its answer before saying the check is still queued.
      *
-     * Much shorter than a manual run's 180s. Nobody is necessarily watching, and a blocked
-     * automatic run should end and let the next cycle retry rather than hold a Chrome window
-     * open for three minutes waiting for a click that may never come.
+     * Runs no longer wait on an Amazon wall at all (2026-11-18): the browser worker pauses its whole queue,
+     * alerts, and resumes by itself once the wall clears. The name is kept so existing config still loads.
      */
     val coShippingPollWallWaitMillis: Long = 45_000,
     /**

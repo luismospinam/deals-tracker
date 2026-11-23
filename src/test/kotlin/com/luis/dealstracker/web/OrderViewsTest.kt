@@ -153,6 +153,19 @@ class OrderViewsTest {
     }
 
     @Test
+    fun `the card column shows what the card took off the shelf price for the quantity bought`() {
+        val l = line(qty = 2, paid = "4056", shelf = "4368")
+        assertEquals(0, bd("624").compareTo(l.cardSaving()))
+        assertEquals(7, l.cardPercent())
+        assertNull(line(shelf = null).cardSaving(), "no shelf reading, no discount claimed")
+        assertEquals(-10, line(paid = "11000", shelf = "10000").cardPercent(), "shelf rose before checkout")
+
+        val html = render(order("A", "2026-11-17T15:00:00Z", l, line(title = "Leche", paid = "5000", shelf = "5000")))
+        assertTrue("col-card" in html && ">Card<" in html)
+        assertTrue("−7%" in html && "\$624 off" in html, html)
+    }
+
+    @Test
     fun `the page reads in Spanish`() {
         val html = com.luis.dealstracker.i18n.I18n.with(com.luis.dealstracker.i18n.Lang.ES) {
             render(

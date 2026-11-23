@@ -2,6 +2,7 @@ package com.luis.dealstracker.agent
 
 import com.luis.dealstracker.config.Defaults
 import com.luis.dealstracker.exito.CartStore
+import com.luis.dealstracker.exito.MyCartStore
 import com.luis.dealstracker.i18n.I18n
 import com.luis.dealstracker.i18n.Lang
 import com.luis.dealstracker.model.CardOffer
@@ -201,6 +202,46 @@ class OrderAgentTest {
         assertTrue(lines.first().contains("Tarjeta Éxito"), lines.first())
         assertTrue(lines.any { it.contains("Fruit is 35% off") })
         assertTrue(lines.last().contains("https://x.trycloudflare.com/groceries?view=pinned#order-agent"))
+    }
+
+    @Test
+    fun `the cart-ready post says when Pinned switched to the cart's store, and only then`() {
+        val order = AgentOrder(3, 9, Instant.EPOCH, CartStore.COLOMBIA, "store_card", "abc")
+        val items = listOf(AgentOrderItem(1, "1", "Banano", bd(5000), bd(6000), null, "r"))
+        val (_, switched) = I18n.with(Lang.EN) { orderReadyMessage(order, items, null, "http://h", pinnedSwitched = true) }
+        assertTrue(switched.any { it == "Pinned now buys at Exito Colombia, so 🛒 adds to this cart." }, switched.toString())
+        assertTrue(switched.last().contains("http://h/groceries"), "the link stays last")
+        val (_, es) = I18n.with(Lang.ES) { orderReadyMessage(order, items, null, "http://h", pinnedSwitched = true) }
+        assertTrue(es.any { it.startsWith("Fijados ahora compra en Exito Colombia") }, es.toString())
+        val (_, same) = I18n.with(Lang.EN) { orderReadyMessage(order, items, null, "http://h") }
+        assertFalse(same.any { it.contains("Pinned now buys") })
+    }
+
+    @Test
+    fun `switching the store saves it only when it changes`() {
+        val before = MyCartStore.current
+        try {
+            MyCartStore.current = CartStore.LAURELES
+            val saved = mutableListOf<CartStore>()
+            assertTrue(MyCartStore.switchTo(CartStore.COLOMBIA) { saved += it })
+            assertEquals(CartStore.COLOMBIA, MyCartStore.current)
+            assertFalse(MyCartStore.switchTo(CartStore.COLOMBIA) { saved += it }, "already there")
+            assertEquals(listOf(CartStore.COLOMBIA), saved)
+        } finally {
+            MyCartStore.current = before
+        }
+    }
+
+    @Test
+    fun `a store that cannot be saved is not switched to`() {
+        val before = MyCartStore.current
+        try {
+            MyCartStore.current = CartStore.LAURELES
+            runCatching { MyCartStore.switchTo(CartStore.COLOMBIA) { error("database down") } }
+            assertEquals(CartStore.LAURELES, MyCartStore.current, "memory and app_settings agree after a failed save")
+        } finally {
+            MyCartStore.current = before
+        }
     }
 
     @Test

@@ -58,6 +58,23 @@ internal fun PlacedLine.shelfEach(): BigDecimal? = shelf?.multiply(multiplier)?.
  */
 internal fun PlacedLine.shelfCost(): BigDecimal? = (shelfEach() ?: unitPrice)?.multiply(quantity.toBigDecimal())
 
+/**
+ * What the card (or a checkout coupon) took off the line: the shelf price for the quantity bought less
+ * what was paid. Null without a shelf reading, so a line never read shows no discount rather than zero.
+ */
+internal fun PlacedLine.cardSaving(): BigDecimal? {
+    val shelf = shelfEach() ?: return null
+    val paid = unitPrice ?: return null
+    return shelf.subtract(paid).multiply(quantity.toBigDecimal())
+}
+
+/** Whole percent the card took off the shelf price; negative when the shelf price rose before checkout. */
+internal fun PlacedLine.cardPercent(): Int? {
+    val shelf = shelfEach()?.takeIf { it.signum() > 0 } ?: return null
+    val paid = unitPrice ?: return null
+    return shelf.subtract(paid).multiply(BigDecimal(100)).divide(shelf, 0, RoundingMode.HALF_UP).toInt()
+}
+
 /** What the same quantity would have cost at the usual price; null when there is nothing to compare. */
 internal fun PlacedLine.usualCost(): BigDecimal? =
     if (unitPrice == null) null else usualEach()?.takeIf { it.signum() > 0 }?.multiply(quantity.toBigDecimal())
@@ -245,6 +262,10 @@ private fun FlowContent.orderTable(order: PlacedOrder) {
                 tr {
                     th(scope = ThScope.col) { +tr("Item", "Producto") }
                     th(scope = ThScope.col, classes = "num") { +tr("Paid", "Pagaste") }
+                    th(scope = ThScope.col, classes = "num col-card") {
+                        title = tr("What the card (or a coupon at checkout) took off the shelf price", "Lo que la tarjeta (o un cupón al pagar) descontó del precio en góndola")
+                        +tr("Card", "Tarjeta")
+                    }
                     th(scope = ThScope.col, classes = "num col-shelf") {
                         title = tr("The price without a card, as last read before the order", "El precio sin tarjeta, según la última lectura antes del pedido")
                         +tr("Shelf then", "Góndola")
@@ -283,6 +304,21 @@ private fun FlowContent.orderTable(order: PlacedOrder) {
                             val shelf = line.shelfEach()
                             if (shelf != null && line.unitPrice != null && shelf.compareTo(line.unitPrice) != 0) {
                                 span("order-diff order-shelf-sub") { +tr("shelf ${money(shelf)}", "góndola ${money(shelf)}") }
+                            }
+                        }
+                        td("num col-card") {
+                            val pct = line.cardPercent()
+                            val off = line.cardSaving()
+                            when {
+                                pct == null || off == null || off.signum() == 0 -> +"—"
+                                off.signum() > 0 -> {
+                                    span("chg chg-down") { +"−$pct%" }
+                                    span("order-diff") { +tr("${money(off)} off", "${money(off)} menos") }
+                                }
+                                else -> {
+                                    span("chg chg-up") { +"+${-pct}%" }
+                                    span("order-diff") { +tr("${money(off.negate())} over shelf", "${money(off.negate())} sobre góndola") }
+                                }
                             }
                         }
                         td("num col-shelf") { +money(line.shelfEach()) }

@@ -23,10 +23,6 @@ import com.luis.dealstracker.model.fitsMinScreen
 import com.luis.dealstracker.model.Deal
 import com.luis.dealstracker.model.DealState
 import com.luis.dealstracker.model.withExcludedTerm
-import com.luis.dealstracker.verify.AmazonVerifier
-import com.luis.dealstracker.verify.VerifyOutcome
-import com.luis.dealstracker.verify.VerifySlot
-import com.luis.dealstracker.verifyConfig
 import com.luis.dealstracker.i18n.tr
 import io.ktor.http.ContentDisposition
 import io.ktor.http.ContentType
@@ -91,6 +87,8 @@ fun Application.routes(
     /** The order agent's carts, for its panel on Pinned. Null with no agents, which hides the panel. */
     agentOrders: com.luis.dealstracker.agent.OrderRepository? = null,
     suggestions: com.luis.dealstracker.agent.SuggestionRepository = com.luis.dealstracker.agent.SuggestionRepository(com.luis.dealstracker.db.Db.dataSource),
+    /** The Amazon checks on the shared browser, for the Verify button and the /browser endpoints. */
+    amazonChecks: com.luis.dealstracker.verify.AmazonChecks? = null,
 ) {
     // Read on every use: the Config tab changes it while the app runs (LiveConfig).
     val app: AppConfig by kotlin.properties.ReadOnlyProperty { _, _ -> LiveConfig.currentOr(bootApp) }
@@ -737,10 +735,11 @@ fun Application.routes(
         post(CART_STORE_PATH) {
             val form = call.receiveParameters()
             val store = com.luis.dealstracker.exito.CartStore.entries.firstOrNull { it.key == form["store"] }
-            if (store != null && store != com.luis.dealstracker.exito.MyCartStore.current) {
-                withContext(Dispatchers.IO) { settings.set(mapOf(SettingsRepository.EXITO_STORE to store.key)) }
-                com.luis.dealstracker.exito.MyCartStore.current = store
-                println("[exito-cart] now buying at ${store.label}")
+            if (store != null) {
+                val switched = withContext(Dispatchers.IO) {
+                    com.luis.dealstracker.exito.MyCartStore.switchTo(store) { settings.set(mapOf(SettingsRepository.EXITO_STORE to it.key)) }
+                }
+                if (switched) println("[exito-cart] now buying at ${store.label}")
             }
             call.respondRedirect(form["back"]?.takeIf { it.startsWith("/") && !it.startsWith("//") } ?: ShelfSection.GROCERIES.path)
         }
@@ -864,71 +863,71 @@ fun Application.routes(
         /**
          * Runs the real browser check for one deal.
          *
-         * Synchronous on purpose, unlike `/refresh`: the click is a question and the answer
-         * belongs in the row that asked it. That costs a request held open for tens of
-         * seconds — a browser cold start plus Amazon's AJAX-filled delivery block — which is
-         * why the button disables itself and shows an indicator while it waits.
+         * Synchronous on purpose, unlike `/refresh`: the click is a question and the answer belongs in the
+         * row that asked it. It goes to the front of the shared browser's queue, so it waits at most for the
+         * check in progress; past `coShippingPollWallWaitMillis` the row says it is still queued, and the
+         * verdict lands on its own.
          */
         post("/deal/{id}/verify") {
             val id = call.parameters["id"]?.toLongOrNull()
                 ?: return@post call.respondText(tr("bad id", "id no válido"), status = HttpStatusCode.BadRequest)
-
-            // Checked before launching anything: a deal that is already decided, MANUAL, or
-            // has no ASIN must not cost a browser launch to find that out.
-            if (repo.coShippingCandidate(id) == null) {
-                return@post respondRow(
-                    id, repo,
-                    call.lang.tr(
-                        "nothing to check — already decided, your own verdict, or no ASIN",
-                        "nada que revisar: ya está decidido, lo marcaste tú, o no tiene ASIN",
-                    ),
-                )
-            }
-
-            // Bounded by the shorter poll wall-wait rather than the CLI's 180s. Someone is
-            // watching a spinner, and an HTTP request should not hang for three minutes.
-            val cfg = verifyConfig(
-                app,
-                batchSize = 1,
-                wallWaitMillis = app.defaults.coShippingPollWallWaitMillis,
-            )
-
-            val outcome = withContext(Dispatchers.IO) {
-                runCatching {
-                    VerifySlot.tryWith(
-                        VerifySlot.lockFileFor(cfg.profileDir),
-                        onBusy = { BUSY },
-                    ) { AmazonVerifier(repo, cfg).run(only = id) }
-                }.getOrElse { e ->
+            val checks = amazonChecks
+                ?: return@post respondRow(id, repo, call.lang.tr("browser checks are not running in this copy of the app", "las revisiones con navegador no corren en esta copia de la app"))
+            val click = withContext(Dispatchers.IO) {
+                runCatching { checks.checkNow(id, app.defaults.coShippingPollWallWaitMillis) }.getOrElse { e ->
                     println("[verify] click failed for deal $id: ${e.message}")
-                    null
+                    com.luis.dealstracker.verify.AmazonChecks.Click.Failed(e.message ?: "error")
                 }
             }
+            respondRow(id, repo, verifyClickNote(click, call.lang))
+        }
 
-            // Every branch that leaves the verdict UNKNOWN needs words, or the row swaps
-            // back looking untouched and the button appears broken.
-            val l = call.lang
-            val wallSeconds = app.defaults.coShippingPollWallWaitMillis / 1000
-            val note = when {
-                outcome == null -> l.tr("the check failed to run — see the app log", "la revisión no pudo ejecutarse; mira el log de la app")
-                outcome === BUSY -> l.tr(
-                    "a verification is already running — try again in a minute",
-                    "ya hay una verificación en curso; intenta de nuevo en un minuto",
-                )
-                // Actionable rather than merely accurate. The wall is a button in a Chrome
-                // window that is open right now, but you are looking at this page instead —
-                // so "a human check was shown" alone leaves you with nowhere to go.
-                outcome.blocked -> l.tr(
-                    "Amazon asked for a human check. Clear it in the Chrome window that opened, " +
-                        "then click verify again — the window closes after ${wallSeconds}s.",
-                    "Amazon pidió una verificación humana. Resuélvela en la ventana de Chrome que se abrió " +
-                        "y vuelve a pulsar verificar; la ventana se cierra después de ${wallSeconds}s.",
-                )
-                outcome.unclear > 0 -> l.tr("the page did not state it either way", "la página no lo indicaba en ningún sentido")
-                outcome.checked == 0 -> l.tr("nothing to check", "nada que revisar")
-                else -> null
-            }
-            respondRow(id, repo, note)
+        // --- the shared Amazon browser: plain text, for the CLI and for looking in on it ---
+
+        // The page the browser's own window rests on while idle; see BrowserViews.kt.
+        get(BROWSER_PATH) {
+            val status = com.luis.dealstracker.verify.AmazonBrowser.installed()?.status()
+            call.respondPage { page(tr("Browser — Deals Tracker", "Navegador — Deals Tracker")) { browserPage(status) } }
+        }
+
+        get(BROWSER_PANEL_PATH) {
+            val status = com.luis.dealstracker.verify.AmazonBrowser.installed()?.status()
+            call.respondFragment { browserPanelFragment(status) }
+        }
+
+        get("/browser/status") {
+            val w = com.luis.dealstracker.verify.AmazonBrowser.installed()
+                ?: return@get call.respondText("no browser worker in this process", status = HttpStatusCode.NotFound)
+            call.respondText(w.status().describe())
+        }
+
+        // Queues a batch now, as `./dt verify` does. Answers at once; the checks show in logs/app.log.
+        post("/browser/verify") {
+            val checks = amazonChecks
+                ?: return@post call.respondText("no browser worker in this process", status = HttpStatusCode.NotFound)
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: app.defaults.coShippingBatchSize
+            val (queued, _) = withContext(Dispatchers.IO) { checks.feed(limit, "verify") }
+            val waiting = com.luis.dealstracker.verify.AmazonBrowser.installed()?.queuedCount() ?: queued
+            call.respondText(
+                if (queued == 0) "nothing new to check (all decided, MANUAL, in backoff, or already queued); $waiting waiting"
+                else "queued $queued Amazon check(s); $waiting waiting in the browser queue. Follow logs/app.log.",
+            )
+        }
+
+        // Closes the browser and holds the queue, so the profile can be used by hand (`./dt assisted`).
+        post("/browser/pause") {
+            val w = com.luis.dealstracker.verify.AmazonBrowser.installed()
+                ?: return@post call.respondText("no browser worker in this process", status = HttpStatusCode.NotFound)
+            val minutes = call.request.queryParameters["minutes"]?.toLongOrNull()?.coerceIn(1, 24 * 60) ?: 30
+            w.pause(minutes)
+            call.respondText("browser checks paused for $minutes min; the browser closes after the current check")
+        }
+
+        post("/browser/resume") {
+            val w = com.luis.dealstracker.verify.AmazonBrowser.installed()
+                ?: return@post call.respondText("no browser worker in this process", status = HttpStatusCode.NotFound)
+            w.resume()
+            call.respondText("browser checks resumed")
         }
 
         // --- watches ---
@@ -1214,12 +1213,41 @@ internal fun watchDraftFrom(params: Parameters): WatchDraft? {
 }
 
 /**
- * Sentinel for "the slot was taken", distinguished from a real result by identity.
+ * The note under a row after a Verify click, or null when the verdict itself says it all.
  *
- * A zero-valued [VerifyOutcome] is indistinguishable from a run that legitimately checked
- * nothing, and the two need different words on the row.
+ * Every answer that leaves the verdict UNKNOWN needs words, or the row swaps back looking untouched and the
+ * button appears broken.
  */
-private val BUSY = VerifyOutcome()
+internal fun verifyClickNote(click: com.luis.dealstracker.verify.AmazonChecks.Click, l: com.luis.dealstracker.i18n.Lang): String? {
+    return when (click) {
+        com.luis.dealstracker.verify.AmazonChecks.Click.NothingToCheck -> l.tr(
+            "nothing to check — already decided, your own verdict, or no ASIN",
+            "nada que revisar: ya está decidido, lo marcaste tú, o no tiene ASIN",
+        )
+        com.luis.dealstracker.verify.AmazonChecks.Click.StillQueued -> l.tr(
+            "still queued behind another check — the verdict appears here on its own; reload in a minute",
+            "sigue en cola detrás de otra revisión; el resultado aparece aquí solo, recarga en un minuto",
+        )
+        // Actionable rather than merely accurate: the wall is a button in the Chrome window on the Mac.
+        is com.luis.dealstracker.verify.AmazonChecks.Click.NeedsHuman -> l.tr(
+            "Amazon asked for a human check. Click \"Continue shopping\" in the Amazon Chrome window, then verify again.",
+            "Amazon pidió una verificación humana. Haz clic en \"Continue shopping\" en la ventana de Chrome de Amazon y vuelve a verificar.",
+        )
+        is com.luis.dealstracker.verify.AmazonChecks.Click.Unavailable -> l.tr(
+            "the browser can't check right now (${click.reason}) — try again in a few minutes",
+            "el navegador no puede revisar ahora (${click.reason}); intenta en unos minutos",
+        )
+        is com.luis.dealstracker.verify.AmazonChecks.Click.Failed -> l.tr(
+            "the check failed (${click.reason}) — see the app log",
+            "la revisión falló (${click.reason}); mira el log de la app",
+        )
+        is com.luis.dealstracker.verify.AmazonChecks.Click.Checked -> when {
+            click.outcome.unclear > 0 -> l.tr("the page did not state it either way", "la página no lo indicaba en ningún sentido")
+            click.outcome.checked == 0 && click.outcome.protectedManual == 0 -> l.tr("nothing to check", "nada que revisar")
+            else -> null
+        }
+    }
+}
 
 /** Query parameters the filter form round-trips, so a submitted value survives re-render. */
 internal val FILTER_PARAMS = listOf(

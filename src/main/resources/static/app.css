@@ -2537,6 +2537,22 @@ details.order > summary .order-total { font-family: var(--mono); color: var(--te
 .order-pay { color: var(--text-faint); font-size: var(--fs-sm); white-space: nowrap; }
 .order-diff.order-shelf-sub { display: none; }
 .chip-over { color: var(--bad); border-color: rgba(217, 86, 110, 0.45); background: rgba(217, 86, 110, 0.1); }
+/* The Orders summary strip. These rules once served the shopping plan too; it went, the strip stayed. */
+.shop-plan {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.shop-plan-h { font-weight: 600; margin-right: 4px; }
+.plan-total { font-family: var(--mono); }
+.plan-note { font-size: var(--fs-sm); color: var(--good); }
+.plan-note.muted { color: var(--text-faint); }
 .order-sum .order-over { color: var(--bad); }
 .order-scroll { overflow-x: auto; }
 .order-table { width: 100%; border-collapse: collapse; }
@@ -2559,7 +2575,7 @@ details.order > summary .order-total { font-family: var(--mono); color: var(--te
   .order-table th, .order-table td { padding: 8px 6px; }
   .order-table th:first-child, .order-table td:first-child { padding-left: 12px; }
   .order-table th:last-child, .order-table td:last-child { padding-right: 12px; }
-  .order-table .col-lowest, .order-table .col-shelf { display: none; }
+  .order-table .col-lowest, .order-table .col-shelf, .order-table .col-card { display: none; }
   .order-diff.order-shelf-sub { display: block; }
 }
 
@@ -2658,4 +2674,33 @@ a.oa-item-title:hover { color: var(--accent); }
   .oa-run button { width: 100%; padding-block: 10px; }
   .oa-feedback-text { font-size: 16px; }
   .oa-feedback-row button { flex: 1; padding-block: 10px; }
+}
+
+/* /browser: the shared Amazon browser's status, which its own window rests on while idle. */
+.bw { max-width: 920px; margin: 0 0 24px; }
+.bw-head { display: flex; align-items: center; gap: 10px; margin: 4px 0 6px; font-size: var(--fs-lg); font-weight: 600; }
+.bw-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--text-faint); flex: none; }
+.bw-ok .bw-dot { background: var(--good); }
+.bw-busy .bw-dot { background: var(--accent); animation: bw-pulse 1.6s ease-in-out infinite; }
+.bw-bad .bw-dot { background: var(--bad); }
+.bw-head.bw-bad { color: var(--bad); }
+@keyframes bw-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .bw-busy .bw-dot { animation: none; } }
+.bw-why { margin: 0 0 12px; color: var(--text-dim); }
+.bw-stats { display: flex; flex-wrap: wrap; gap: 0; margin: 14px 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.bw-stat { padding: 10px 16px; border-right: 1px solid var(--line-soft); min-width: 110px; }
+.bw-stat:last-child { border-right: 0; }
+.bw-stat dt { font-size: var(--fs-xs); color: var(--text-faint); }
+.bw-stat dd { margin: 2px 0 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.bw-stat dd.bw-bad, .bw-out.bw-bad { color: var(--bad); }
+.bw-out.bw-ok { color: var(--good); }
+.bw-err { margin: 0 0 12px; font-size: var(--fs-sm); color: var(--text-dim); overflow-wrap: anywhere; }
+.bw-err-h { color: var(--text-faint); }
+.bw-muted { color: var(--text-faint); font-size: var(--fs-sm); margin: 0 0 8px; }
+.bw-recent .bw-time { text-align: left; color: var(--text-dim); }
+.bw-recent .bw-job { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  /* A 3 x 2 grid whose 1px gaps draw the dividers, so no cell ends up with a stray border. */
+  .bw-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; background: var(--line-soft); }
+  .bw-stat { min-width: 0; padding: 8px 12px; border-right: 0; background: var(--surface); }
 }

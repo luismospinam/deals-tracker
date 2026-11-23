@@ -30,6 +30,11 @@ class AgentJobs(
     private val publicUrl: () -> String? = { null },
     /** Run before each order run: refreshes the account's Exito orders, so last night's order is seen this morning. */
     private val beforeOrderRun: () -> Unit = {},
+    /**
+     * Points Pinned's cart button at the store of a cart just filled, so items added by hand go into it.
+     * True when that changed the store (the post then says so).
+     */
+    private val followCart: (com.luis.dealstracker.exito.CartStore) -> Boolean = { false },
 ) {
     val running: Boolean get() = runner.running
 
@@ -64,7 +69,11 @@ class AgentJobs(
             val order = repo.forRun(id)
             val items = order?.let { repo.items(it.id) }.orEmpty()
             if (order != null && items.isNotEmpty()) {
-                val (title, lines) = orderReadyMessage(order, items, outcome.text, publicUrl() ?: baseUrl)
+                val switched = runCatching { followCart(order.store) }
+                    .onFailure { println("[agent] order: could not switch Pinned to ${order.store.label}: ${it.message}") }
+                    .getOrDefault(false)
+                if (switched) println("[exito-cart] now buying at ${order.store.label}, where the order agent filled today's cart")
+                val (title, lines) = orderReadyMessage(order, items, outcome.text, publicUrl() ?: baseUrl, pinnedSwitched = switched)
                 notifyOrder(title, lines)
             } else if (!outcome.ok && !wasFailing && trigger == "schedule") {
                 notify(tr("Order agent failed", "Falló el agente de pedidos"), listOf(outcome.error ?: "", tr("It retries hourly. See Groceries → Pinned.", "Reintenta cada hora. Mira Mercado → Fijados.")))

@@ -1,18 +1,22 @@
 package com.luis.dealstracker.sources.amazon
 
-import com.luis.dealstracker.i18n.tr
-import com.luis.dealstracker.notify.Notifier
+import com.luis.dealstracker.browser.ChromeSession
+import com.luis.dealstracker.browser.Job
+import com.luis.dealstracker.browser.JobContext
+import com.luis.dealstracker.browser.JobResult
+import com.luis.dealstracker.browser.OnHuman
+import com.luis.dealstracker.browser.Priority
 import com.luis.dealstracker.sources.PoliteHttp
-import com.luis.dealstracker.verify.VerifySlot
+import com.luis.dealstracker.verify.AmazonBrowser
+import com.luis.dealstracker.verify.AmazonBrowserSettings
 import com.luis.dealstracker.verify.botWallMarkers
-import com.luis.dealstracker.verify.trimProfileCache
 import com.microsoft.playwright.BrowserContext
-import com.microsoft.playwright.BrowserType
 import com.microsoft.playwright.Page
-import com.microsoft.playwright.Playwright
 import com.microsoft.playwright.options.Cookie
-import java.io.File
-import java.nio.file.Paths
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Fetches amazon.com HTML, cheaply when Amazon allows it and through the trusted browser
@@ -38,15 +42,11 @@ import java.nio.file.Paths
  *
  * ## Sharing the profile safely
  *
- * Chrome takes an exclusive lock on its `--user-data-dir`, so two Chromes on one profile do
- * not both start — the second hands off to the first and Playwright dies on an opaque closed-
- * target error. `VerifySlot` already arbitrates exactly this between the poller's scheduled
- * verification, the UI's Verify button and `./dt verify`, so this adapter takes the same lock
- * rather than inventing a second mechanism.
- *
- * When the slot is busy the fetch is **abandoned, not queued**: a verification run lasts
- * minutes, and the next poll comes around within the hour. Skipping and logging beats blocking
- * an ingest cycle behind a browser.
+ * Chrome takes an exclusive lock on its `--user-data-dir`, so this adapter never launches one. Its
+ * browser reads are jobs on [AmazonBrowser]'s worker (2026-11-18), the same long-lived Chrome the
+ * shipping and page checks use, queued ahead of those checks so an ingest cycle waits at most for the
+ * one in progress. When the browser is down or waiting for a person the fetch is turned away at once
+ * and the item is skipped: the next poll retries.
  *
  * ## What this deliberately does not do
  *
@@ -151,130 +151,105 @@ internal class AmazonFetcher(
     }
 
     /**
-     * The trusted path: the same persistent Chrome the shipping verifier uses.
+     * The trusted path: a job on the shared Amazon browser.
      *
      * Headed, because a headless session on this profile walls after ~9 page loads where a
      * headed one reaches 40-55 — and because a headless run appeared to spend the profile's
-     * accumulated trust. That measurement is recorded against `verifyPeriodically` in `App.kt`
-     * and applies unchanged here.
+     * accumulated trust.
      */
-    private fun fetchViaBrowser(url: String, expect: String?): String? = VerifySlot.tryWith(
-        VerifySlot.lockFileFor(profileDir),
-        onBusy = {
-            println(
-                "[$logPrefix] a verification run holds the Chrome profile; skipping the " +
-                    "browser fetch for $url — the next poll will retry",
-            )
-            null
-        },
-    ) {
-        runCatching {
-            var page = openPage()
-            page.navigate(url)
-            page.waitForLoadState()
-
-            // A stale Amazon session cookie, not a blocked IP, is what usually gets us refused.
-            //
-            // Measured 2026-09-21, headed, same machine and same minute: this profile received
-            // Amazon's 503 refusal (2,316 bytes, 0 results) while a FRESH profile got 48 results.
-            // `clearCookies()` on the very same context then returned 48 results immediately. The
-            // profile was not burnt and the IP was not blocked — one `session-id` had simply gone
-            // sour, and it persisted because the profile persists.
-            //
-            // So a refusal earns exactly one retry with the Amazon cookies dropped. Deliberately
-            // once: if a clean session is refused too, that is a real block and retrying would
-            // just spend the profile's remaining goodwill.
-            if (botWallMarkers(page.content()).isNotEmpty()) {
-                println("[$logPrefix] refused — dropping the stale session and retrying once")
-                resetSession()
-                page = openPage()
-                page.navigate(url)
-                page.waitForLoadState()
+    private suspend fun fetchViaBrowser(url: String, expect: String?): String? {
+        val worker = AmazonBrowser.get(AmazonBrowserSettings(profileDir = profileDir))
+        val future = worker.submit(
+            Job<ChromeSession, String>(
+                name = "fetch ${url.removePrefix("https://www.amazon.com").take(70)}",
+                priority = Priority.FETCH,
+                timeoutMillis = 120_000,
+                onHuman = OnHuman.FAIL,
+                failFastWhenUnavailable = true,
+            ) { ctx -> readInBrowser(ctx, url, expect) },
+        )
+        val result = try {
+            withContext(Dispatchers.IO) { future.get(BROWSER_WAIT_MILLIS, TimeUnit.MILLISECONDS) }
+        } catch (_: TimeoutException) {
+            future.cancel(false)
+            println("[$logPrefix] the browser queue did not reach $url within ${BROWSER_WAIT_MILLIS / 1000}s; skipping")
+            return null
+        }
+        return when (result) {
+            is JobResult.Done -> {
+                println("[$logPrefix] read $url via the browser profile")
+                result.value
             }
-
-            // Still walled after a clean session: this is the "Click the button below to continue
-            // shopping" screen, and it is a single button a person can clear in one click.
-            //
-            // Worth waiting for rather than abandoning. The window is already open and visible, so
-            // giving up leaves it sitting on that page looking broken while the run reports items
-            // as unreadable — 31 in one measured run. `AmazonVerifier` has always paused here; this
-            // fetcher did not, which is the whole difference between "the browser is blocked" and
-            // "nobody told the operator there was a button".
-            //
-            // Bounded, and it only asks when a window is genuinely on screen.
-            if (botWallMarkers(page.content()).isNotEmpty()) {
-                if (waitForHumanToClear(page, url)) {
-                    page.navigate(url)
-                    page.waitForLoadState()
-                }
+            is JobResult.Unavailable -> {
+                browserWalled = true
+                println("[$logPrefix] the browser is unavailable (${result.reason}) — no browser fetches for the rest of this run")
+                null
             }
-
-            // Wait for the content that proves the page rendered, rather than trusting
-            // `waitForLoadState`. Amazon's search results are server-rendered but the document
-            // reports loaded before the result grid is in the DOM, so reading immediately
-            // returned markup with **zero** tiles -- which the adapter then reported as "the
-            // markup may have changed". A short explicit wait for the real selector is the
-            // difference between a usable page and a false selector alarm.
-            if (expect != null) {
-                runCatching {
-                    page.waitForSelector(
-                        expect,
-                        Page.WaitForSelectorOptions().setTimeout(15_000.0),
-                    )
-                }
-            }
-
-            val html = page.content()
-            val walls = botWallMarkers(html)
-            if (walls.isNotEmpty()) {
+            is JobResult.NeedsHuman -> {
                 // Only here is the browser genuinely refused, and only here do we stop trying.
                 browserWalled = true
-                println(
-                    "[$logPrefix] the browser was walled too (${walls.first()}) — " +
-                        "backing off for the rest of this run",
-                )
+                println("[$logPrefix] the browser was walled too — backing off for the rest of this run; checks pause until it is cleared")
                 null
-            } else {
-                println("[$logPrefix] read $url via the browser profile")
-                html
             }
-        }.onFailure { println("[$logPrefix] browser fetch failed: ${it.message}") }.getOrNull()
+            is JobResult.Failed -> {
+                println("[$logPrefix] browser fetch failed: ${result.error.message?.lineSequence()?.firstOrNull()}")
+                null
+            }
+        }
     }
 
-    /**
-     * One browser, one page, reused for the whole run.
-     *
-     * Relaunching per request was costing ~8 seconds of Chrome startup each time and opening a
-     * fresh window in the operator's face; `AmazonVerifier` reuses a single context across its
-     * whole batch for the same reason. Kept lazily so a run that is never blocked never starts
-     * a browser at all.
-     */
-    private fun openPage(): Page {
-        playwright?.let { return page!! }
+    /** Runs on the browser worker's thread. */
+    private fun readInBrowser(ctx: JobContext<ChromeSession>, url: String, expect: String?): String {
+        val context = ctx.session.context
+        pinCurrency(context)
+        var page = ctx.session.page()
+        ctx.pace()
+        page.navigate(url)
+        page.waitForLoadState()
 
-        // Before launch, for the reason the verifier documents: Chrome holds these files open
-        // while it lives, so the point is to hand it a profile it can work with.
+        // A stale Amazon session cookie, not a blocked IP, is what usually gets us refused.
         //
-        // Not optional. The shared profile reached 467MB (405MB of it `Default/Cache`) and every
-        // navigation then failed with `Timeout 30000ms exceeded` while curl fetched the same URL
-        // in seconds — 33 items unread in one run. `AmazonVerifier` has trimmed this since it hit
-        // the same wall at 1.5GB; this fetcher drives the same profile and simply never did.
-        trimProfileCache(profileDir, MAX_PROFILE_CACHE_MB)
+        // Measured 2026-09-21, headed, same machine and same minute: this profile received
+        // Amazon's 503 refusal (2,316 bytes, 0 results) while a FRESH profile got 48 results.
+        // `clearCookies()` on the very same context then returned 48 results immediately. The
+        // profile was not burnt and the IP was not blocked — one `session-id` had simply gone
+        // sour, and it persisted because the profile persists.
+        //
+        // So a refusal earns exactly one retry with the Amazon cookies dropped. Deliberately
+        // once: if a clean session is refused too, that is a real block and retrying would
+        // just spend the profile's remaining goodwill.
+        if (botWallMarkers(page.content()).isNotEmpty()) {
+            println("[$logPrefix] refused — dropping the stale session and retrying once")
+            resetSession(context)
+            page = ctx.session.page()
+            ctx.pace()
+            page.navigate(url)
+            page.waitForLoadState()
+        }
 
-        val pw = Playwright.create()
-        playwright = pw
-        val ctx = pw.chromium().launchPersistentContext(
-            Paths.get(File(profileDir).absolutePath),
-            BrowserType.LaunchPersistentContextOptions()
-                .setChannel("chrome")
-                .setHeadless(false)
-                .setViewportSize(1400, 950)
-                // Pinned for the same reason as the HTTP path -- see pinCurrency.
-                .setLocale("en-US"),
-        )
-        context = ctx
-        pinCurrency(ctx)
-        return (ctx.pages().firstOrNull() ?: ctx.newPage()).also { page = it }
+        // Still walled after a clean session: the "Click the button below to continue shopping" screen,
+        // a single button a person can clear in one click. It is never clicked automatically -- the button
+        // is Amazon asking whether a human is present. The worker pauses every browser check, alerts, and
+        // resumes on its own once the page clears.
+        if (botWallMarkers(page.content()).isNotEmpty()) {
+            showBanner(page)
+            ctx.humanNeeded(
+                reason = "Amazon is showing its \"Continue shopping\" check",
+                instructions = "Click \"Continue shopping\" in the Amazon Chrome window on the Mac. Nothing clicks it automatically.",
+                cleared = { s -> botWallMarkers(s.page().content()).isEmpty() },
+            )
+        }
+
+        // Wait for the content that proves the page rendered, rather than trusting
+        // `waitForLoadState`. Amazon's search results are server-rendered but the document
+        // reports loaded before the result grid is in the DOM, so reading immediately
+        // returned markup with **zero** tiles -- which the adapter then reported as "the
+        // markup may have changed". A short explicit wait for the real selector is the
+        // difference between a usable page and a false selector alarm.
+        if (expect != null) {
+            runCatching { page.waitForSelector(expect, Page.WaitForSelectorOptions().setTimeout(15_000.0)) }
+        }
+        return page.content()
     }
 
     /**
@@ -305,51 +280,6 @@ internal class AmazonFetcher(
     private var lastRequestAt = 0L
 
     /**
-     * Waits for the operator to clear Amazon's one-button interstitial.
-     *
-     * Deliberately does **not** click it. The button is Amazon asking whether a human is present,
-     * and answering that question mechanically would be exactly the kind of evasion this project
-     * has consistently refused — the same reasoning recorded for the shipping verifier. It puts a
-     * banner on the page, says so in the log, and polls.
-     *
-     * Returns true when the wall cleared, false on timeout. A timeout also sets [browserWalled],
-     * so the rest of the run stops asking rather than opening a window per item and waiting again.
-     */
-    private fun waitForHumanToClear(page: Page, url: String): Boolean {
-        println(
-            "[$logPrefix] Amazon is showing its 'Continue shopping' check. Please click it in the " +
-                "open window — waiting up to ${WALL_WAIT_MILLIS / 1000}s. It will not be clicked " +
-                "automatically.",
-        )
-        showBanner(page)
-
-        // Also say so on the desktop. The in-page banner is only visible if the operator happens
-        // to be looking at that window, and this fetcher runs inside an hourly poll -- so without
-        // this it waits 90 seconds for a click nobody knew was wanted. Same title and group as the
-        // shipping verifier's prompt, because it is the same ask about the same window.
-        // 'Continue shopping' stays in English in both: it is the label on Amazon's own button.
-        val lang = com.luis.dealstracker.i18n.AppLanguage.current
-        Notifier.notify(
-            title = lang.tr("Deals Tracker: Amazon needs a human", "Deals Tracker: Amazon necesita a una persona"),
-            message = lang.tr("Click 'Continue shopping' in the Chrome window", "Haz clic en 'Continue shopping' en la ventana de Chrome"),
-            group = "amazon-wall",
-        )
-
-        val deadline = System.currentTimeMillis() + WALL_WAIT_MILLIS
-        while (System.currentTimeMillis() < deadline) {
-            page.waitForTimeout(2_000.0)
-            if (botWallMarkers(page.content()).isEmpty()) {
-                println("[$logPrefix] cleared — continuing")
-                return true
-            }
-        }
-
-        browserWalled = true
-        println("[$logPrefix] not cleared within ${WALL_WAIT_MILLIS / 1000}s — backing off for the rest of this run")
-        return false
-    }
-
-    /**
      * Amber banner explaining why the window is sitting there.
      *
      * Without it the operator sees an Amazon page and no indication that anything is waiting on
@@ -372,7 +302,7 @@ internal class AmazonFetcher(
                     document.body.appendChild(b);
                   }
                   b.textContent = 'deals-tracker: please click the button on this page to continue. ' +
-                    'Nothing is clicked automatically.';
+                    'Nothing is clicked automatically; checks resume by themselves once it clears.';
                 }
                 """.trimIndent(),
             )
@@ -426,8 +356,7 @@ internal class AmazonFetcher(
      *
      * Playwright has no per-cookie delete, so the jar is read, filtered and re-added.
      */
-    private fun resetSession() {
-        val ctx = context ?: return
+    private fun resetSession(ctx: BrowserContext) {
         val keep = runCatching {
             ctx.cookies().filter { it.name in PRESERVED_COOKIES }
         }.getOrDefault(emptyList())
@@ -440,21 +369,10 @@ internal class AmazonFetcher(
     }
 
     /**
-     * Shuts the browser down if one was started. Must be called when the fetch finishes, or the
-     * Chrome window outlives the run and keeps its lock on the profile — which would then block
-     * the shipping verifier rather than merely being untidy.
+     * Nothing to release: the browser belongs to [AmazonBrowser]'s worker and stays open. Kept so the
+     * callers' try/finally blocks need not change.
      */
-    fun close() {
-        runCatching { context?.close() }
-        runCatching { playwright?.close() }
-        context = null
-        playwright = null
-        page = null
-    }
-
-    private var playwright: Playwright? = null
-    private var context: BrowserContext? = null
-    private var page: Page? = null
+    fun close() {}
 
     private companion object {
         /**
@@ -468,21 +386,10 @@ internal class AmazonFetcher(
         const val CURRENCY = "USD"
 
         /**
-         * Cache ceiling for the shared Chrome profile, in MB.
-         *
-         * Matches `CoShippingConfig.maxProfileCacheMb` so the two tools that drive this profile
-         * agree about when it has grown too big to use.
+         * How long an ingest cycle waits for its browser read. Fetches go ahead of the queued checks,
+         * so this covers the one check in progress (up to 150s) and the fetch itself.
          */
-        const val MAX_PROFILE_CACHE_MB = 400L
-
-        /**
-         * How long to wait for the operator to clear Amazon's one-button check.
-         *
-         * 90s: long enough to notice a window and click, short enough that an unattended overnight
-         * poll is not held open for minutes. The verifier uses 180s for a manual run and 45s for a
-         * scheduled one; this sits between, because an ingest cycle may or may not be watched.
-         */
-        const val WALL_WAIT_MILLIS = 90_000L
+        const val BROWSER_WAIT_MILLIS = 240_000L
 
         /**
          * Minimum gap between amazon.com requests, in ms. See `pace`.

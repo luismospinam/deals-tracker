@@ -107,8 +107,8 @@ defaults:
   # by coShippingMaxPerRun (100), and diminishing: the queue is ordered by DealScore, so item
   # 20 is by construction less attractive than item 15.
   coShippingPollBatch: 50
-  # Shorter than a manual run's 180s -- nobody is necessarily watching an automatic one,
-  # so it should give up and let the next cycle retry rather than hold a window open.
+  # How long the Verify button waits for its answer before saying "still queued". Nothing waits on an
+  # Amazon wall any more: the shared browser pauses its queue, alerts on Discord, and resumes once it clears.
   coShippingPollWallWaitMillis: 45000
 
   # Days after which a tracked Amazon row's own page is read again for a page-true price. 2, down

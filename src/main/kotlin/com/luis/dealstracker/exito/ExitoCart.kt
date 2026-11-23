@@ -70,11 +70,21 @@ enum class CartStore(
 
 /**
  * The store in force. Read on every render and every add; written at boot from `app_settings` and by the
- * switch (`POST /exito-store`), which saves it too. In memory because a page draws hundreds of rows.
+ * switch (`POST /exito-store`), which saves it too, and by the order agent once it has filled a cart, so
+ * Pinned's 🛒 adds to that cart. In memory because a page draws hundreds of rows.
  */
 object MyCartStore {
     @Volatile
     var current: CartStore = CartStore.LAURELES
+
+    /** Makes [store] the one bought at, [save]d so it survives a restart. False when it already was. */
+    @Synchronized
+    fun switchTo(store: CartStore, save: (CartStore) -> Unit): Boolean {
+        if (store == current) return false
+        save(store)
+        current = store
+        return true
+    }
 }
 
 /** Every provider a cart purchase's product may be a row of, at any store. */

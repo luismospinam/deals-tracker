@@ -508,8 +508,9 @@ blanket `Disallow: /` entries there target named AI crawlers), so the approach i
 ourselves, go slowly, and stop when refused.
 
 When plain HTTP is throttled the adapter escalates to the **headed Chrome profile the shipping
-verifier already maintains**, sharing its `VerifySlot` lock so the two can never fight over the
-profile. Sustained use gets that walled too, and then a run tracks few items or none. It
+verifier already maintains**, as a job on the shared Amazon browser (see
+[The shared Amazon browser](#the-shared-amazon-browser)), queued ahead of the checks so the two can
+never fight over the profile. Sustained use gets that walled too, and then a run tracks few items or none. It
 degrades to *fewer* items rather than wrong ones, and repeated polls accumulate coverage the
 way Slickdeals does — so `maxItemsPerSearch` is deliberately small.
 
@@ -1591,8 +1592,9 @@ resolved either by clicking **ships / doesn't** in the UI, or by the automated v
 ./dt run --args="--verify-co-shipping --limit=10"
 ```
 
-It opens a **headed** Chrome using a persistent profile (`.amazon-profile/`, gitignored).
-The first run asks you to set the delivery country — and optionally sign in, which you type
+With the app running this queues the batch on its browser (below); otherwise it opens a **headed**
+Chrome using the persistent profile (`.amazon-profile/`, gitignored). The first run asks you to set the
+delivery country — and optionally sign in, which you type
 yourself; nothing about credentials is read or stored. After that the profile carries the
 session, so later runs need no interaction.
 
@@ -1646,6 +1648,60 @@ backwards.
   page loads regardless of pacing. The wall is a single button, which is why this runs
   headed and pauses for you rather than trying to get around it. It never solves a
   challenge and never spoofs anything.
+
+### The shared Amazon browser
+
+Every Amazon browser read goes through **one Chrome that stays open**, owned by a worker in the app
+(`browser/BrowserWorker.kt`). Before 2026-11-18 each job launched its own Chrome on `.amazon-profile`:
+the hourly shipping step, the 20-minute page recheck, the Verify button and the Amazon fetcher's fallback.
+Chrome lets one process hold a profile, so two starting together meant one failed or skipped (6 of 52
+launches that day), and every batch paid ~8s of startup and a window popping up.
+
+Now those callers only queue work. The hourly step and the page cleanup plan what is due and queue
+**one job per row** (a row already queued is not queued twice); the worker takes them in priority order
+(Verify clicks, then fetches an ingest is waiting on, then batch work in the order the SQL ranks it) at
+**one shared pace**, `coShippingDelayMillis` ± `coShippingDelayJitterMillis` between page loads whoever
+asks. A click waits at most for the check in progress.
+
+The `browser` package knows nothing about deals or Amazon: an engine (how to start Chrome), jobs (what
+to do in it), results and alert events. That is deliberate, so it can move into a service of its own.
+
+**One browser failing must not stop the checks.** What it does about each failure:
+
+| what goes wrong | what happens | alert |
+|---|---|---|
+| Chrome will not start (profile locked, a Chrome you opened on the profile, Chrome missing) | retries at 30s, doubling to every 15 min; work stays queued; a click is told at once | after 3 failed starts |
+| Chrome crashes, or its window is closed, mid-check | a fresh Chrome; that check runs again once | after 4 restarts in an hour |
+| a check hangs past its limit (150s; 120s for a fetch) | the watchdog kills Chrome's processes, the check fails and backs off, the next gets a fresh Chrome | — |
+| it stays hung even after the kill | the frozen thread is abandoned, a new worker thread takes over | at once |
+| Amazon shows its "Continue shopping" check, or the delivery country is lost | the queue pauses with the window on that page; it resumes within seconds of you clearing it, or tries again after an hour; the check that hit it runs again. A missing country cookie first gets a reload of amazon.com and 10s to come back | once the pause has lasted a minute |
+| checks fail while Chrome is fine (database, a bug) | Chrome is kept; each failed row is recorded as an attempt so it backs off | after 5 in a row |
+| Chrome has been up 12 hours | closed and reopened between checks; the profile cache is trimmed while it is closed | — |
+| Chrome's own lock is left behind by a crash | removed when no process holds the profile (the "Opening in existing browser session" error) | — |
+
+Alerts go to the ops channel: a desktop banner and the Discord health webhook (`DISCORD_HEALTH_WEBHOOK_URL`,
+else the watch digest's). Each incident is posted once, reminded every 2 hours while it lasts, and
+followed by a "running again" post when it clears. A failing webhook never holds up a check.
+
+**The window rests on `localhost:8080/browser`** once the queue has been empty for 5 seconds, so it
+never sits on a blank tab or a stale product. That page shows the state (idle, working on which check,
+waiting for a person and for how long, down and when it next retries), the queue, how long the browser has
+been open, jobs done and failed, restarts in the last hour, open incidents, the last error and the latest
+checks with their result and duration. It refreshes its panel every 5 seconds over htmx, not with a page
+reload, which could collide with a check navigating the same window. Open it in any browser to look in.
+If the window is closed while idle, a fresh one opens at once instead of on the next check.
+
+Plain-text endpoints, for the terminal:
+
+```bash
+curl -s localhost:8080/browser/status                     # state, queue, open time, restarts, last error
+curl -s -X POST 'localhost:8080/browser/verify?limit=20'  # queue a batch now (what ./dt verify does when the app runs)
+curl -s -X POST 'localhost:8080/browser/pause?minutes=30' # close Chrome and hold the queue, to use the profile by hand
+curl -s -X POST localhost:8080/browser/resume
+```
+
+`./dt run --args="--verify-co-shipping"` asks the running app to queue the batch; only with the app down
+does it open a Chrome of its own. The Exito login renewal uses its own profile and is unaffected.
 
 ## Colombia shipping (manual fallback)
 

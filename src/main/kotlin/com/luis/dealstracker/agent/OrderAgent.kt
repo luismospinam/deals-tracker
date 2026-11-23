@@ -244,7 +244,11 @@ internal fun payLabel(key: String): String = when (val c = cardOf(key).getOrNull
 }
 
 /** The banner and Discord post for a filled cart: store, total, card, the agent's reply, the items, the link. */
-internal fun orderReadyMessage(order: AgentOrder, items: List<AgentOrderItem>, summary: String?, baseUrl: String): Pair<String, List<String>> {
+internal fun orderReadyMessage(
+    order: AgentOrder, items: List<AgentOrderItem>, summary: String?, baseUrl: String,
+    /** Pinned was buying at the other store and now buys at this cart's, which the post says. */
+    pinnedSwitched: Boolean = false,
+): Pair<String, List<String>> {
     fun cop(v: BigDecimal) = com.luis.dealstracker.model.formatMoney(v, "COP")
     val total = cartTotal(items)
     val usual = items.fold(BigDecimal.ZERO) { s, i -> s + (i.usual ?: i.price ?: BigDecimal.ZERO) }
@@ -257,6 +261,10 @@ internal fun orderReadyMessage(order: AgentOrder, items: List<AgentOrderItem>, s
             if (usual > total) com.luis.dealstracker.i18n.tr(" ${cop(usual - total)} under usual prices.", " ${cop(usual - total)} por debajo de los precios habituales.") else "")
         summary?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it.take(600)) }
         items.forEach { i -> add("• ${i.title.take(60)} — ${cop(i.cardPrice ?: i.price ?: BigDecimal.ZERO)}") }
+        if (pinnedSwitched) add(com.luis.dealstracker.i18n.tr(
+            "Pinned now buys at ${order.store.label}, so 🛒 adds to this cart.",
+            "Fijados ahora compra en ${order.store.label}, así que 🛒 agrega a este carrito.",
+        ))
         add(com.luis.dealstracker.i18n.tr("Review it and open the cart on [Pinned]($baseUrl$ORDER_PANEL_PATH).", "Revísalo y abre el carrito en [Fijados]($baseUrl$ORDER_PANEL_PATH)."))
     }
     return title to lines

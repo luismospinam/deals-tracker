@@ -6,14 +6,13 @@ import com.luis.dealstracker.sources.amazon.AmazonSelectors
 import com.luis.dealstracker.i18n.tr
 import com.luis.dealstracker.db.DealRepository
 import com.luis.dealstracker.model.CoShipping
-import com.luis.dealstracker.notify.Notifier
+import com.luis.dealstracker.browser.ChromeSession
+import com.luis.dealstracker.browser.JobContext
+import com.luis.dealstracker.browser.jittered
 import com.microsoft.playwright.BrowserContext
-import com.microsoft.playwright.BrowserType
 import com.microsoft.playwright.Page
-import com.microsoft.playwright.Playwright
 import com.microsoft.playwright.TimeoutError
 import java.io.File
-import java.nio.file.Paths
 
 /**
  * Tunables for the Colombia shipping check. Config-driven so the pacing can be changed
@@ -43,8 +42,6 @@ data class CoShippingConfig(
     /** Headed by default: Amazon periodically wants a human, and headless cannot ask. */
     val headless: Boolean = false,
     val profileDir: String = ".amazon-profile",
-    /** How long to wait for the operator to clear a human check before giving up. */
-    val wallWaitMillis: Long = 180_000,
     /** `#availability` and `#deliveryBlockMessage` are both AJAX-filled; they must be polled. */
     val signalTimeoutMillis: Long = 20_000,
     /**
@@ -124,18 +121,29 @@ data class VerifyOutcome(
     val priceCorrected: Int = 0,
     /** Right-size siblings started in place of a retired row. */
     val siblingsAdded: Int = 0,
-)
+    /** Rows retired because Amazon no longer has the product ("Page Not Found"). */
+    val gone: Int = 0,
+) {
+    operator fun plus(o: VerifyOutcome) = VerifyOutcome(
+        checked + o.checked, yes + o.yes, no + o.no, unclear + o.unclear, protectedManual + o.protectedManual,
+        blocked || o.blocked, sizeRejected + o.sizeRejected, priceCorrected + o.priceCorrected, siblingsAdded + o.siblingsAdded,
+        gone + o.gone,
+    )
+}
 
 /**
  * Verifies Amazon → Colombia shipping eligibility for stored deals.
  *
  * Runs **assisted**: unattended requests from a datacenter IP were blocked after ~7 page
  * loads, and Amazon's wall is a single button a person can clear. So the browser is headed
- * by default, and when Amazon asks for a human the run pauses and says so.
+ * by default, and when Amazon asks for a human the shared browser's queue pauses and says so.
+ *
+ * [plan] reads what is due; [check] visits one row inside a job on [AmazonBrowser]'s worker, which
+ * owns the browser, the pacing and every browser failure. See [AmazonChecks] for how they are queued.
  *
  * Boundaries this deliberately keeps:
  *  - Never solves a challenge, never spoofs a fingerprint, never rotates anything. A block
- *    is reported and the run stops.
+ *    pauses the queue until a person clears it.
  *  - Never handles credentials. If the operator signs in, they do it themselves in the
  *    window; the persistent profile then carries that session forward.
  *  - Never overwrites a MANUAL verdict — enforced in SQL, not by remembering to check.
@@ -147,228 +155,174 @@ class AmazonVerifier(
     private val extractor = CoShippingExtractor(config.country)
     private val selectors = AmazonSelectors.fromOptions(config.amazonOptions)
 
+    /** One row to visit, and what the visit is for. */
+    data class Item(
+        val dealId: Long,
+        val asin: String,
+        val title: String,
+        /** Its size and price still need reading from its own page. */
+        val page: Boolean = false,
+        /** Its shipping is undecided, or a settled verdict is due again. */
+        val ship: Boolean = false,
+        /** A retired wrong-size row still owed a search of its family for the right size. */
+        val recover: Boolean = false,
+    )
+
     /**
-     * @param only verify just this one deal, for the UI's Verify button. Bypasses the
-     *   backoff window that batch runs respect — backoff throttles unattended retries,
-     *   whereas a click is a person asking for this deal now.
+     * What is due, in the order it should be checked.
+     *
+     * @param only just this one deal, for the Verify button. Bypasses the backoff that batch runs respect --
+     *   backoff throttles unattended retries, whereas a click is a person asking for this deal now.
      */
-    fun run(limit: Int? = null, only: Long? = null): VerifyOutcome {
-        // Rows that still need their size and price read from their own page. Ahead of the shipping
-        // queue: they are the Tracked tab's rows, which `prioritySources` already puts first there.
-        var needsPage = emptySet<Long>()
-        // Rows whose SHIPPING is undecided. A row visited only for its page keeps its verdict.
-        var shipIds = emptySet<Long>()
-        // Retired wrong-size rows still owed a search of their family for the right size.
-        var recovery = emptySet<Long>()
-        val candidates = if (only != null) {
-            listOfNotNull(repo.coShippingCandidate(only)).also { shipIds = it.map { c -> c.first }.toSet() }
-        } else {
-            val take = (limit ?: config.batchSize).coerceAtMost(config.maxPerRun)
-            val pages = repo.pageCheckCandidates(take, config.prioritySources, recheckDays = config.pageRecheckDays, pinnedRecheckHours = config.pinnedPageRecheckHours, retireAfterHours = retireAfterHours(config.amazonOptions))
-            val recover = repo.siblingRecoveryCandidates(take, config.prioritySources)
-            val ship = repo.coShippingCandidates(take, prioritySources = config.prioritySources, recheckYesDays = config.shippingRecheckDays)
-            needsPage = pages.map { it.first }.toSet()
-            recovery = recover.map { it.first }.toSet()
-            shipIds = ship.map { it.first }.toSet()
-            (pages + recover + ship.filter { it.first !in needsPage }).take(take)
+    fun plan(limit: Int? = null, only: Long? = null): List<Item> {
+        if (only != null) {
+            return listOfNotNull(repo.coShippingCandidate(only)).map { (id, asin, title) -> Item(id, asin, title, ship = true) }
         }
-
-        // Never a silent skip: deals with no ASIN cannot be looked up by this route and
-        // that fact has to surface, or the totals quietly stop adding up. Only for batch
-        // runs -- for a single click the count of *other* unreachable deals is noise.
-        if (only == null) {
-            val uncheckable = repo.coShippingUncheckableCount()
-            if (uncheckable > 0) {
-                println("[verify] $uncheckable active UNKNOWN deal(s) have no ASIN and cannot be checked this way")
-            }
-        }
-        if (candidates.isEmpty()) {
-            println("[verify] nothing to check (all decided, MANUAL, or still in backoff)")
-            return VerifyOutcome()
-        }
-        println("[verify] checking ${candidates.size} deal(s), ~${config.delayMillis / 1000}s apart (±${config.delayJitterMillis / 1000}s), country=${config.country}")
-
-        var outcome = VerifyOutcome()
-        trimProfileCache(config.profileDir, config.maxProfileCacheMb)
-
-        Playwright.create().use { pw ->
-            val ctx = pw.chromium().launchPersistentContext(
-                Paths.get(File(config.profileDir).absolutePath),
-                BrowserType.LaunchPersistentContextOptions()
-                    .setChannel("chrome")
-                    .setHeadless(config.headless)
-                    .setViewportSize(1400, 950),
-            )
-            val page = ctx.pages().firstOrNull() ?: ctx.newPage()
-            page.setDefaultNavigationTimeout(config.navigationTimeoutMillis.toDouble())
-            try {
-                if (!ensureCountry(ctx, page)) {
-                    println("[verify] destination country is not set — stopping before any check")
-                    return VerifyOutcome(blocked = true)
-                }
-
-                // A plain loop, not forEachIndexed: `return@forEachIndexed` is *continue*,
-                // not break, so the previous version printed "stopping the run" and then
-                // carried on hitting a site that had just objected.
-                progressTotal = candidates.size
-                var lastHitAmazon = false
-                for ((i, candidate) in candidates.withIndex()) {
-                    val (dealId, asin, title) = candidate
-                    progressDone = i
-                    // Only pause when the previous iteration actually hit Amazon; deals
-                    // resolved from the title cost no request and need no cooling off.
-                    if (i > 0 && lastHitAmazon) {
-                        val pause = pauseMillis(config.delayMillis, config.delayJitterMillis)
-                        showStatus(page, i, candidates.size, "pausing ${pause / 1000}s to stay polite")
-                        page.waitForTimeout(pause.toDouble())
-                    }
-                    lastHitAmazon = false
-
-                    // Digital items are identifiable from the stored title alone, so resolve
-                    // them WITHOUT loading a page. Amazon requests are the scarce resource
-                    // here, and there is nothing on the page to learn: a Kindle book renders
-                    // no shipping widget at all.
-                    val titleOnly = PageSignals(title = title)
-                    if (dealId !in needsPage && dealId !in recovery && extractor.isDigital(titleOnly)) {
-                        val v = extractor.extract(titleOnly)
-                        repo.recordCoShippingCheck(
-                            dealId, v.value, v.unclear, v.evidence, v.importChargesIncluded, v.shippingCost,
-                        )
-                        outcome = outcome.copy(checked = outcome.checked + 1, yes = outcome.yes + 1)
-                        println("[verify] $asin → ${v.value.name}  (digital, no page load needed)")
-                        continue
-                    }
-                    lastHitAmazon = true
-
-                    val signals = try {
-                        readSignals(page, asin)?.copy(title = title)
-                    } catch (e: TimeoutError) {
-                        // One slow page is that deal's problem, not the batch's. Recorded as an
-                        // unclear attempt so it backs off like any other inconclusive read,
-                        // rather than staying a fresh candidate that stalls every run.
-                        repo.recordCoShippingCheck(
-                            dealId, CoShipping.UNKNOWN, unclear = true,
-                            evidence = "page did not load within ${config.navigationTimeoutMillis / 1000}s",
-                            importFree = null, shippingCost = null,
-                        )
-                        // A read that failed is not "gone": count it so retirement waits (see deactivateStale).
-                        if (dealId in needsPage) repo.recordPageAttempt(dealId)
-                        println("[verify] $asin → UNCLEAR  page did not load within ${config.navigationTimeoutMillis / 1000}s — skipped, will retry after backoff")
-                        outcome = outcome.copy(checked = outcome.checked + 1, unclear = outcome.unclear + 1)
-                        continue
-                    }
-                    if (signals == null) {
-                        // Record the failed attempt before leaving. Without this the deal
-                        // keeps checked_at=NULL and attempts=0, so it stays a fresh
-                        // candidate forever with no backoff -- the exact retry loop the V5
-                        // state model exists to prevent, reintroduced via this path.
-                        repo.recordCoShippingCheck(
-                            dealId, CoShipping.UNKNOWN, unclear = true,
-                            evidence = "blocked by Amazon human check", importFree = null,
-                            shippingCost = null,
-                        )
-                        if (dealId in needsPage) repo.recordPageAttempt(dealId)
-                        println("[verify] blocked at $asin — stopping the run (attempt recorded, will back off)")
-                        outcome = outcome.copy(blocked = true, unclear = outcome.unclear + 1)
-                        break
-                    }
-
-                    // A retired row owed its family search: the page just loaded lists every child, so look
-                    // for the wanted size in it. Nothing else about the row is touched.
-                    if (dealId in recovery) {
-                        val claimed = SizeCheck.claimedSize(title)
-                        val sibling = if (signals.productPage) claimed?.let { AmazonParser.siblingForSize(lastPageHtml, it) } else null
-                        val added = sibling != null && trackSibling(page, sibling, dealId, asin, title)
-                        repo.recordSiblingAttempt(dealId, added)
-                        if (sibling == null) println("[verify] $asin → retired row: no size $claimed in the family${if (signals.productPage) "" else " (page unreadable)"}")
-                        outcome = outcome.copy(checked = outcome.checked + 1, siblingsAdded = outcome.siblingsAdded + (if (added) 1 else 0))
-                        continue
-                    }
-
-                    // Size and price first: a row its own page refutes has no shipping verdict worth
-                    // recording, and a corrected price should land even when shipping is unclear.
-                    if (dealId in needsPage) {
-                        val result = checkPage(dealId, asin, title, signals)
-                        outcome = outcome.copy(
-                            sizeRejected = outcome.sizeRejected + (if (result == PageResult.REJECTED) 1 else 0),
-                            priceCorrected = outcome.priceCorrected + (if (result == PageResult.PRICE_CORRECTED) 1 else 0),
-                        )
-                        if (result == PageResult.REJECTED) {
-                            outcome = outcome.copy(checked = outcome.checked + 1)
-                            val sibling = pendingSibling
-                            pendingSibling = null
-                            val added = sibling != null && trackSibling(page, sibling, dealId, asin, title)
-                            repo.recordSiblingAttempt(dealId, added)
-                            if (added) outcome = outcome.copy(siblingsAdded = outcome.siblingsAdded + 1)
-                            continue
-                        }
-                    }
-                    val verdict = extractor.extract(signals)
-                    // A row only visited for its page was already decided on shipping; recording again
-                    // would overwrite a settled verdict with whatever this load happened to render. Unless
-                    // the read is unambiguous (see clearEnoughToRefresh): a "FREE" that Amazon has since
-                    // withdrawn otherwise survives until the 5-day shipping recheck, though the page that
-                    // contradicts it was just loaded.
-                    if (dealId !in shipIds && !extractor.clearEnoughToRefresh(signals, verdict)) {
-                        outcome = outcome.copy(checked = outcome.checked + 1)
-                        continue
-                    }
-                    snapShippingEvidence(page, asin, verdict)
-                    val written = repo.recordCoShippingCheck(
-                        dealId, verdict.value, verdict.unclear, verdict.evidence,
-                        verdict.importChargesIncluded, verdict.shippingCost,
-                    )
-                    outcome = when {
-                        !written -> outcome.copy(protectedManual = outcome.protectedManual + 1)
-                        verdict.unclear -> outcome.copy(checked = outcome.checked + 1, unclear = outcome.unclear + 1)
-                        verdict.value.name == "YES" -> outcome.copy(checked = outcome.checked + 1, yes = outcome.yes + 1)
-                        else -> outcome.copy(checked = outcome.checked + 1, no = outcome.no + 1)
-                    }
-                    val label = if (verdict.unclear) "UNCLEAR" else verdict.value.name
-                    val ship = verdict.shippingCost?.let {
-                        if (it.signum() == 0) "  free shipping" else "  shipping +\$$it"
-                    } ?: ""
-                    println("[verify] $asin → $label$ship${if (!written) " (skipped: manual verdict protected)" else ""}")
-                    println("[verify]   evidence: ${verdict.evidence.take(110)}")
-                }
-            } finally {
-                ctx.close()
-            }
-        }
-        return outcome
+        val take = (limit ?: config.batchSize).coerceAtMost(config.maxPerRun)
+        // Rows that still need their size and price read from their own page go ahead of the shipping queue:
+        // they are the Tracked tab's rows, which `prioritySources` already puts first there.
+        val pages = repo.pageCheckCandidates(take, config.prioritySources, recheckDays = config.pageRecheckDays, pinnedRecheckHours = config.pinnedPageRecheckHours, retireAfterHours = retireAfterHours(config.amazonOptions))
+        val recover = repo.siblingRecoveryCandidates(take, config.prioritySources)
+        val ship = repo.coShippingCandidates(take, prioritySources = config.prioritySources, recheckYesDays = config.shippingRecheckDays)
+        // Never a silent skip: deals with no ASIN cannot be looked up by this route and that has to surface,
+        // or the totals quietly stop adding up.
+        val uncheckable = repo.coShippingUncheckableCount()
+        if (uncheckable > 0) println("[verify] $uncheckable active UNKNOWN deal(s) have no ASIN and cannot be checked this way")
+        return planItems(pages, recover, ship, take)
     }
 
     /**
-     * Confirms the session ships to [CoShippingConfig.country], waiting for the operator to
-     * set it if not. Detected via the `sp-cdn` cookie rather than page text, because the
-     * visible location element is absent on some page variants.
+     * Checks one row in the shared browser. Runs on the browser worker's thread.
+     *
+     * Amazon's human check and a lost delivery country are not failures here: they pause the worker
+     * ([JobContext.humanNeeded]) and this item runs again once a person has cleared them. A page that does
+     * not load in time is recorded as an unclear attempt, so it backs off like any inconclusive read.
      */
-    private fun ensureCountry(ctx: BrowserContext, page: Page): Boolean {
-        if (countryOf(ctx) != null && countryOf(ctx) == COUNTRY_CODES[config.country]) return true
+    fun check(ctx: JobContext<ChromeSession>, item: Item): VerifyOutcome {
+        val (dealId, asin, title) = item
+        val page = ctx.session.page()
+        page.setDefaultNavigationTimeout(config.navigationTimeoutMillis.toDouble())
 
-        println("[verify] destination is not ${config.country} yet — opening amazon.com")
-        page.navigate("https://www.amazon.com/")
-        page.waitForLoadState()
-        println(
-            """
-            |
-            | ACTION NEEDED in the browser window:
-            |   • clear any "continue shopping" check
-            |   • optionally sign in (type it yourself; nothing is read or stored here)
-            |   • set delivery to ${config.country}: "Delivering to …" → "or ship outside the US"
-            |
-            | Waiting up to ${config.wallWaitMillis / 1000}s; this continues by itself once the cookie changes.
-            """.trimMargin(),
-        )
-        val deadline = System.currentTimeMillis() + config.wallWaitMillis
-        while (System.currentTimeMillis() < deadline) {
-            if (countryOf(ctx) == COUNTRY_CODES[config.country]) {
-                println("[verify] ✓ ${config.country} confirmed")
-                return true
-            }
-            page.waitForTimeout(2500.0)
+        // Digital items are identifiable from the stored title alone, so resolve them WITHOUT loading a page.
+        // Amazon requests are the scarce resource here, and a Kindle book renders no shipping widget at all.
+        val titleOnly = PageSignals(title = title)
+        if (!item.page && !item.recover && extractor.isDigital(titleOnly)) {
+            val v = extractor.extract(titleOnly)
+            repo.recordCoShippingCheck(dealId, v.value, v.unclear, v.evidence, v.importChargesIncluded, v.shippingCost)
+            println("[verify] $asin → ${v.value.name}  (digital, no page load needed)")
+            return VerifyOutcome(checked = 1, yes = 1)
         }
-        return false
+
+        ensureCountry(ctx)
+        queuedNote = ctx.queued
+
+        val signals = try {
+            readSignals(ctx, asin)!!.copy(title = title)
+        } catch (_: ProductGone) {
+            repo.retireGoneListing(dealId, "Amazon shows \"Page Not Found\" for $asin: the listing was removed")
+            println("[verify] $asin → GONE  Amazon shows \"Page Not Found\" — listing removed, row retired")
+            return VerifyOutcome(checked = 1, gone = 1)
+        } catch (e: TimeoutError) {
+            // One slow page is that deal's problem, not the queue's.
+            repo.recordCoShippingCheck(
+                dealId, CoShipping.UNKNOWN, unclear = true,
+                evidence = "page did not load within ${config.navigationTimeoutMillis / 1000}s",
+                importFree = null, shippingCost = null,
+            )
+            // A read that failed is not "gone": count it so retirement waits (see deactivateStale).
+            if (item.page) repo.recordPageAttempt(dealId)
+            println("[verify] $asin → UNCLEAR  page did not load within ${config.navigationTimeoutMillis / 1000}s — skipped, will retry after backoff")
+            return VerifyOutcome(checked = 1, unclear = 1)
+        }
+
+        // A retired row owed its family search: the page just loaded lists every child, so look for the
+        // wanted size in it. Nothing else about the row is touched.
+        if (item.recover) {
+            val claimed = SizeCheck.claimedSize(title)
+            val sibling = if (signals.productPage) claimed?.let { AmazonParser.siblingForSize(lastPageHtml, it) } else null
+            val added = sibling != null && trackSibling(ctx, sibling, dealId, asin, title)
+            repo.recordSiblingAttempt(dealId, added)
+            if (sibling == null) println("[verify] $asin → retired row: no size $claimed in the family${if (signals.productPage) "" else " (page unreadable)"}")
+            return VerifyOutcome(checked = 1, siblingsAdded = if (added) 1 else 0)
+        }
+
+        var outcome = VerifyOutcome()
+        // Size and price first: a row its own page refutes has no shipping verdict worth recording, and a
+        // corrected price should land even when shipping is unclear.
+        if (item.page) {
+            val result = checkPage(dealId, asin, title, signals)
+            outcome = outcome.copy(
+                sizeRejected = if (result == PageResult.REJECTED) 1 else 0,
+                priceCorrected = if (result == PageResult.PRICE_CORRECTED) 1 else 0,
+            )
+            if (result == PageResult.REJECTED) {
+                val sibling = pendingSibling
+                pendingSibling = null
+                val added = sibling != null && trackSibling(ctx, sibling, dealId, asin, title)
+                repo.recordSiblingAttempt(dealId, added)
+                return outcome.copy(checked = 1, siblingsAdded = if (added) 1 else 0)
+            }
+        }
+        val verdict = extractor.extract(signals)
+        // A row only visited for its page was already decided on shipping; recording again would overwrite a
+        // settled verdict with whatever this load happened to render. Unless the read is unambiguous (see
+        // clearEnoughToRefresh): a "FREE" that Amazon has since withdrawn otherwise survives until the 5-day
+        // shipping recheck, though the page that contradicts it was just loaded.
+        if (!item.ship && !extractor.clearEnoughToRefresh(signals, verdict)) return outcome.copy(checked = 1)
+        snapShippingEvidence(page, asin, verdict)
+        val written = repo.recordCoShippingCheck(
+            dealId, verdict.value, verdict.unclear, verdict.evidence,
+            verdict.importChargesIncluded, verdict.shippingCost,
+        )
+        outcome = when {
+            !written -> outcome.copy(protectedManual = 1)
+            verdict.unclear -> outcome.copy(checked = 1, unclear = 1)
+            verdict.value.name == "YES" -> outcome.copy(checked = 1, yes = 1)
+            else -> outcome.copy(checked = 1, no = 1)
+        }
+        val label = if (verdict.unclear) "UNCLEAR" else verdict.value.name
+        val ship = verdict.shippingCost?.let { if (it.signum() == 0) "  free shipping" else "  shipping +\$$it" } ?: ""
+        println("[verify] $asin → $label$ship${if (!written) " (skipped: manual verdict protected)" else ""}")
+        println("[verify]   evidence: ${verdict.evidence.take(110)}")
+        return outcome
+    }
+
+    /** Checks still waiting behind the current one, for the in-page banner. */
+    private var queuedNote = 0
+
+    /**
+     * Confirms the session ships to [CoShippingConfig.country], or pauses the worker until a person sets it.
+     * Detected via the `sp-cdn` cookie rather than page text, because the visible location element is absent
+     * on some page variants.
+     */
+    private fun ensureCountry(ctx: JobContext<ChromeSession>) {
+        val want = COUNTRY_CODES[config.country]
+        if (countryOf(ctx.session.context) == want) return
+        println("[verify] destination is not ${config.country} — asking for a person")
+        val page = ctx.session.page()
+        ctx.pace()
+        runCatching {
+            page.navigate("https://www.amazon.com/")
+            page.waitForLoadState()
+        }
+        // Amazon re-issues `sp-cdn` on a page load, so a cookie missing for one read usually comes back by
+        // itself (2026-11-18: an alert fired and cleared within seconds). Give it a moment before asking anyone.
+        val until = System.currentTimeMillis() + 10_000
+        while (System.currentTimeMillis() < until) {
+            if (countryOf(ctx.session.context) == want) {
+                println("[verify] ${config.country} came back after reloading amazon.com — carrying on")
+                return
+            }
+            ctx.checkAborted()
+            page.waitForTimeout(1_000.0)
+        }
+        showStatus(page, "waiting for you to set delivery to ${config.country}")
+        ctx.humanNeeded(
+            reason = "Amazon's delivery country is not ${config.country}",
+            instructions = "In the Amazon Chrome window: \"Delivering to …\" → \"or ship outside the US\" → ${config.country}. " +
+                "Signing in is optional and is yours to type; nothing is read or stored.",
+            cleared = { s -> countryOf(s.context) == want },
+        )
     }
 
     /**
@@ -378,14 +332,14 @@ class AmazonVerifier(
      * polling), which is indistinguishable from a hang. Stating the progress and the reason
      * for the pause removes the ambiguity.
      */
-    private fun showStatus(page: Page, done: Int, total: Int, note: String) {
+    private fun showStatus(page: Page, note: String) {
         // Always create-or-update. Navigation destroys the DOM, so an update-only path
         // meant the banner vanished after the first page and never came back.
-        val label = if (done >= 0) "verified $done of $total · $note" else note
+        val queued = queuedNote
         runCatching {
             page.evaluate(
                 """
-                ([done, total, note]) => {
+                ([queued, note]) => {
                   let b = document.getElementById('dt-status-banner');
                   if (!b) {
                     b = document.createElement('div');
@@ -395,11 +349,11 @@ class AmazonVerifier(
                       'padding:9px 16px;text-align:center;border-top:2px solid #5b9dff';
                     document.body.appendChild(b);
                   }
-                  b.textContent = 'Deals Tracker — verified ' + done + ' of ' + total +
-                    ' · ' + note + ' · no action needed unless an amber banner appears';
+                  b.textContent = 'Deals Tracker — ' + note + ' · ' + queued + ' more queued' +
+                    ' · this window stays open; no action needed unless an amber banner appears';
                 }
                 """.trimIndent(),
-                listOf(done, total, note),
+                listOf(queued, note),
             )
         }
     }
@@ -423,31 +377,15 @@ class AmazonVerifier(
                     'background:#f5a623;color:#1a1a1a;font:600 16px/1.5 -apple-system,sans-serif;' +
                     'padding:14px 18px;text-align:center;box-shadow:0 2px 12px rgba(0,0,0,.4)';
                   b.textContent = 'Deals Tracker needs you: click Amazon\'s "Continue shopping" ' +
-                    'button below to carry on verifying (' + asin + '). Waiting…';
+                    'button below. Checks are paused (' + asin + ') and resume by themselves once it clears.';
                   document.body.appendChild(b);
                 }
                 """.trimIndent(),
                 asin,
             )
         }
-        // Desktop notification, so it is noticed even when the window is not focused.
-        //
-        // Routed through `Notifier` rather than calling `osascript` directly, which is what this
-        // did. The difference is what happens when the banner is CLICKED: an AppleScript
-        // notification carries no click action, so macOS falls back to opening the app that sent
-        // it -- Script Editor. That is exactly the confusing outcome `Notifier` documents and
-        // solves by preferring `terminal-notifier`, which is installed here.
-        //
-        // No `openUrl`: the thing to act on is the Chrome window already on screen, not a page in
-        // this app. Grouped so repeated prompts replace one another instead of stacking up a
-        // column of identical banners during a long batch.
-        // 'Continue shopping' stays in English in both: it is the label on Amazon's own button.
-        val lang = com.luis.dealstracker.i18n.AppLanguage.current
-        Notifier.notify(
-            title = lang.tr("Deals Tracker: Amazon needs a human", "Deals Tracker: Amazon necesita a una persona"),
-            message = lang.tr("Click 'Continue shopping' in the Chrome window", "Haz clic en 'Continue shopping' en la ventana de Chrome"),
-            group = "amazon-wall",
-        )
+        // No desktop notification from here any more: the browser worker announces the pause itself, on the
+        // desktop and on Discord, once per incident rather than once per page.
     }
 
     /**
@@ -486,31 +424,38 @@ class AmazonVerifier(
         return botWallMarkers(html)
     }
 
-    /** Returns null when Amazon is blocking and the operator did not clear it. */
     /** The product page the last [readSignals] saw, kept so a rejection can look for the right size in it. */
     private var lastPageHtml = ""
-    private var progressDone = 0
-    private var progressTotal = 0
 
-    private fun readSignals(page: Page, asin: String): PageSignals? {
+    /**
+     * Loads one product page and reads what the verdicts need.
+     *
+     * On Amazon's human check the main read pauses the worker and this item is retried once it clears
+     * ([JobContext.humanNeeded]). A sibling read ([softWall]) only flags the pause and returns null, so the
+     * row it belongs to is recorded and not visited twice.
+     */
+    private fun readSignals(ctx: JobContext<ChromeSession>, asin: String, softWall: Boolean = false): PageSignals? {
+        val page = ctx.session.page()
+        ctx.pace()
         page.navigate("https://www.amazon.com/dp/$asin")
         page.waitForLoadState()
         // Re-assert after navigation: the previous page's banner went with the old DOM.
-        showStatus(page, progressDone, progressTotal, "reading shipping info for $asin")
+        showStatus(page, "reading shipping info for $asin")
 
-        var walls = wallMarkersOn(page)
-        if (walls.isNotEmpty()) {
-            println("[verify] human check shown (${walls.first()}) — please clear it in the window")
+        // Before the wall check: a removed listing's page shares a marker with Amazon's refusal page.
+        if (looksNotFound(runCatching { page.content() }.getOrDefault(""))) throw ProductGone(asin)
+
+        if (wallMarkersOn(page).isNotEmpty()) {
+            println("[verify] human check shown at $asin — pausing checks until it is cleared in the window")
             askForHelp(page, asin)
-            val until = System.currentTimeMillis() + config.wallWaitMillis
-            while (System.currentTimeMillis() < until && walls.isNotEmpty()) {
-                page.waitForTimeout(3000.0)
-                walls = wallMarkersOn(page)
+            val reason = "Amazon is showing its \"Continue shopping\" check"
+            val instructions = "Click \"Continue shopping\" in the Amazon Chrome window on the Mac. Nothing clicks it automatically."
+            val cleared: (ChromeSession) -> Boolean = { s -> wallMarkersOn(s.page()).isEmpty() }
+            if (softWall) {
+                ctx.flagHuman(reason, instructions, cleared)
+                return null
             }
-            if (walls.isNotEmpty()) return null
-            println("[verify] cleared — continuing")
-            page.navigate("https://www.amazon.com/dp/$asin")
-            page.waitForLoadState()
+            ctx.humanNeeded(reason, instructions, cleared)
         }
 
         // Poll: both regions are empty on load and filled by AJAX. Reading once would make
@@ -584,12 +529,13 @@ class AmazonVerifier(
      * added only if THAT page confirms the size; the variation table naming it is not enough.
      * Returns whether a row was added.
      */
-    private fun trackSibling(page: Page, sibling: AmazonParser.Sibling, replacesDealId: Long, replacedAsin: String, title: String): Boolean {
+    private fun trackSibling(ctx: JobContext<ChromeSession>, sibling: AmazonParser.Sibling, replacesDealId: Long, replacedAsin: String, title: String): Boolean {
         val wanted = SizeCheck.claimedSize(title) ?: return false
-        page.waitForTimeout(pauseMillis(config.delayMillis, config.delayJitterMillis).toDouble())
         val signals = try {
-            readSignals(page, sibling.asin)
+            readSignals(ctx, sibling.asin, softWall = true)
         } catch (e: TimeoutError) {
+            null
+        } catch (_: ProductGone) {
             null
         }
         if (signals == null || !signals.productPage) {
@@ -728,7 +674,29 @@ internal fun retireAfterHours(options: Map<String, String>): Int =
  * A fixed beat is the most machine-like pattern a session can show; the spread breaks it up at no cost
  * to the average.
  */
-internal fun pauseMillis(base: Long, jitter: Long, random: kotlin.random.Random = kotlin.random.Random.Default): Long {
-    if (jitter <= 0) return base
-    return (base + random.nextLong(-jitter, jitter + 1)).coerceAtLeast(1_000)
+internal fun pauseMillis(base: Long, jitter: Long, random: kotlin.random.Random = kotlin.random.Random.Default): Long =
+    jittered(base, jitter, random)
+
+/**
+ * The visit list: page reads, then family searches, then shipping checks not already covered by a page read,
+ * capped at [take]. A row due for both its page and its shipping is visited once, for both.
+ */
+internal fun planItems(
+    pages: List<Triple<Long, String, String>>,
+    recover: List<Triple<Long, String, String>>,
+    ship: List<Triple<Long, String, String>>,
+    take: Int,
+): List<AmazonVerifier.Item> {
+    val shipIds = ship.map { it.first }.toSet()
+    val pageIds = pages.map { it.first }.toSet()
+    val recoverIds = recover.map { it.first }.toSet()
+    return (pages + recover + ship.filter { it.first !in pageIds })
+        .distinctBy { it.first }
+        .take(take)
+        .map { (id, asin, title) ->
+            AmazonVerifier.Item(id, asin, title, page = id in pageIds, ship = id in shipIds, recover = id in recoverIds && id !in pageIds)
+        }
 }
+
+/** The product page is Amazon's "Page Not Found": the listing no longer exists. */
+internal class ProductGone(asin: String) : RuntimeException("$asin: Amazon shows Page Not Found")

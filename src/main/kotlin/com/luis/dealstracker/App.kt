@@ -17,7 +17,6 @@ import com.luis.dealstracker.db.ManualItemRepository
 import com.luis.dealstracker.db.WatchRepository
 import com.luis.dealstracker.ingest.Categorizer
 import com.luis.dealstracker.ingest.WatchService
-import com.luis.dealstracker.verify.AmazonVerifier
 import com.luis.dealstracker.verify.CoShippingConfig
 import com.luis.dealstracker.ingest.IngestService
 import com.luis.dealstracker.ingest.ManualItemService
@@ -41,8 +40,10 @@ import com.luis.dealstracker.web.routes
 import com.luis.dealstracker.web.trackingSources
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
-import com.luis.dealstracker.verify.VerifyOutcome
-import com.luis.dealstracker.verify.VerifySlot
+import com.luis.dealstracker.verify.AmazonBrowser
+import com.luis.dealstracker.verify.AmazonBrowserSettings
+import com.luis.dealstracker.verify.AmazonChecks
+import com.luis.dealstracker.verify.summarize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -171,6 +172,9 @@ fun main(args: Array<String>) {
         }
     }
     val ops = com.luis.dealstracker.ops.OpsJobs(projectDir, repo, SettingsRepository(Db.dataSource), ::live, alert = opsAlert)
+    // Every Amazon browser check goes through the one long-lived browser (browser/BrowserWorker). The worker
+    // itself is started below, and only by the copy that polls; this is how the jobs reach it.
+    val amazonChecks = AmazonChecks(repo, { AmazonBrowser.get(amazonBrowserSettings(live())) }, { verifyConfig(live()) })
     val watchService = WatchService(
         watches, baseUrl = "http://localhost:$port", fx = rates::current,
         digest = { live().defaults.watchDigestTimes.isNotEmpty() },
@@ -213,25 +217,39 @@ fun main(args: Array<String>) {
 
     if (args.contains("--verify-co-shipping")) {
         val limit = args.firstOrNull { it.startsWith("--limit=") }?.substringAfter("=")?.toIntOrNull()
-        val cfg = verifyConfig(app, headless = args.contains("--headless"))
-        // The running app verifies on a schedule too, and both share one Chrome profile.
-        // Without this the loser of that race dies on an opaque Playwright error.
-        val outcome = VerifySlot.tryWith(
-            VerifySlot.lockFileFor(cfg.profileDir),
-            onBusy = {
-                println(
-                    "[verify] another verification is already running -- most likely the app's " +
-                        "own scheduled run. Both share ${cfg.profileDir}, which Chrome locks, " +
-                        "so only one can hold it. Retry in a minute.",
-                )
-                null
-            },
-        ) { AmazonVerifier(repo, cfg).run(limit) }
-
-        if (outcome != null) {
-            println("\n${summarize(outcome)}")
+            ?: app.defaults.coShippingBatchSize
+        // The running app owns the Amazon profile's browser. Ask it to queue the batch rather than fight it
+        // for the profile; only with the app down does this process open a browser of its own.
+        val viaApp = askAppToVerify(port, limit)
+        if (viaApp != null) {
+            println("[verify] the app is running, so its browser does the checks: $viaApp")
+            http.close()
+            return
+        }
+        val headless = args.contains("--headless")
+        val worker = AmazonBrowser.get(amazonBrowserSettings(app).copy(headless = headless))
+        val checks = AmazonChecks(repo, { worker }, { verifyConfig(app, headless = headless) })
+        val (queued, total) = checks.feed(limit, "verify")
+        if (queued == 0) {
+            println("[verify] nothing to check (all decided, MANUAL, or still in backoff)")
+        } else {
+            // Waits for the batch, but not for a browser that cannot start at all.
+            while (!total.isDone) {
+                Thread.sleep(2_000)
+                val st = worker.status()
+                if (st.state == com.luis.dealstracker.browser.WorkerState.DOWN && st.launches == 0) {
+                    println("[verify] ${st.reason}")
+                    break
+                }
+                if (st.state == com.luis.dealstracker.browser.WorkerState.NEEDS_HUMAN) {
+                    println("[verify] waiting for you in the Chrome window: ${st.reason}")
+                    Thread.sleep(15_000)
+                }
+            }
+            total.getNow(null)?.let { println("\n${summarize(it)}") }
             repo.coShippingStats().forEach { (k, v) -> println("  ${k.padEnd(18)} $v") }
         }
+        worker.stop()
         http.close()
         return
     }
@@ -340,6 +358,17 @@ fun main(args: Array<String>) {
     // crawled twice. DEALS_NO_POLLER=1 serves the UI and nothing else.
     val pollerEnabled = System.getenv("DEALS_NO_POLLER") != "1"
     if (!pollerEnabled) println("[poller] disabled by DEALS_NO_POLLER=1 -- serving the UI only")
+    // The Amazon profile's browser opens now and stays open. Problems it cannot fix itself (it will not start,
+    // Amazon wants a person, it keeps crashing or freezing, checks keep failing) go to the ops alert: a desktop
+    // banner and the Discord health channel, once per incident and again when it clears.
+    if (pollerEnabled) {
+        // While idle the window rests on the app's /browser page instead of a blank tab or a stale product.
+        val settings = amazonBrowserSettings(app).copy(idleUrl = "http://127.0.0.1:$port/browser")
+        val worker = AmazonBrowser.create(settings, opsAlert)
+        AmazonBrowser.install(worker)
+        worker.start()
+        Runtime.getRuntime().addShutdownHook(Thread { worker.stop() })
+    }
     val falabellaSources = app.providers.filter { it.enabled && it.type == "falabella-next" }.map { it.id }
 
     // Hourly poll lives inside the app process rather than a separate cron entry
@@ -408,7 +437,7 @@ fun main(args: Array<String>) {
             // already-stored backlog any less worth verifying.
             cycle++
             if (everyN > 0 && cycle % everyN == 0) {
-                verifyPeriodically(repo, live())
+                verifyPeriodically(amazonChecks, live())
             }
         }
     }
@@ -581,13 +610,13 @@ fun main(args: Array<String>) {
     }
 
     // Reads each search-found item's own page for its size and price, faster than the poll's drip while
-    // a backlog exists. Shares the verifier's Chrome profile through VerifySlot, so it simply skips a
-    // turn when the poll's run (or a click) has it. Quiet once nothing is left to check.
+    // a backlog exists. It only queues them: the shared Amazon browser reads them at one pace for all, so it
+    // can no longer collide with the poll's checks or a click. Quiet once nothing is left to check.
     if (pollerEnabled && app.defaults.pageCleanupBatch > 0) {
         scope.launch {
             delay(5 * 60_000L)
             while (true) {
-                val blocked = pageCleanupOnce(repo, app)
+                val blocked = pageCleanupOnce(amazonChecks, repo, live())
                 delay(if (blocked) 60 * 60_000L else app.defaults.pageCleanupEveryMinutes.coerceAtLeast(5) * 60_000L)
             }
         }
@@ -701,6 +730,10 @@ fun main(args: Array<String>) {
         publicUrl = { runCatching { com.luis.dealstracker.agent.tunnelUrl(File(projectDir, "logs/tunnel.log").readText()) }.getOrNull() },
         // Orders are read every 12 hours; the agent reads them right before it judges yesterday's cart.
         beforeOrderRun = { kotlinx.coroutines.runBlocking { println(exitoOrders.sync()) } },
+        // The cart just filled is the one to pay, so Pinned's 🛒 buys at its store from now on.
+        followCart = { store ->
+            com.luis.dealstracker.exito.MyCartStore.switchTo(store) { SettingsRepository(Db.dataSource).set(mapOf(SettingsRepository.EXITO_STORE to it.key)) }
+        },
     )
     if (pollerEnabled && mcpStarted) scope.launch {
         delay(2 * 60_000L)
@@ -816,7 +849,7 @@ fun main(args: Array<String>) {
         com.luis.dealstracker.web.sessionSecret(File(projectDir, ".session-secret")),
     )
     embeddedServer(Netty, host = host, port = port) {
-        routes(repo, watches, ingest, manualService, manualItems, app, categorizer, scope, ask, rates, groceryRepo, disabledSearches, com.luis.dealstracker.db.DailyChangeRepository(Db.dataSource), exitoCart, ops = ops, purchaseLog = purchaseLog, agents = if (mcpStarted) agentJobs else null, agentOrders = agentOrders, gate = gate, onGroceryPinned = { aislePins.trySend(Unit) })
+        routes(repo, watches, ingest, manualService, manualItems, app, categorizer, scope, ask, rates, groceryRepo, disabledSearches, com.luis.dealstracker.db.DailyChangeRepository(Db.dataSource), exitoCart, ops = ops, purchaseLog = purchaseLog, agents = if (mcpStarted) agentJobs else null, agentOrders = agentOrders, amazonChecks = if (pollerEnabled) amazonChecks else null, gate = gate, onGroceryPinned = { aislePins.trySend(Unit) })
     }.start(wait = true)
 }
 
@@ -944,7 +977,6 @@ internal fun verifyConfig(
     app: AppConfig,
     headless: Boolean = false,
     batchSize: Int = app.defaults.coShippingBatchSize,
-    wallWaitMillis: Long = CoShippingConfig().wallWaitMillis,
 ) = CoShippingConfig(
     country = app.defaults.coShippingCountry,
     batchSize = batchSize,
@@ -954,7 +986,6 @@ internal fun verifyConfig(
     // The Tracked tab's own providers, so the tab and the queue's priority cannot drift apart.
     prioritySources = trackingSources(app),
     headless = headless,
-    wallWaitMillis = wallWaitMillis,
     // The Amazon provider's selectors, so a corrected price selector reaches the page-price read too.
     amazonOptions = app.providers.firstOrNull { it.type == "amazon" }?.options.orEmpty(),
     pageRecheckDays = app.defaults.pageRecheckDays,
@@ -962,61 +993,25 @@ internal fun verifyConfig(
     shippingRecheckDays = app.defaults.shippingRecheckDays,
 )
 
-private fun summarize(outcome: VerifyOutcome): String =
-    "[verify] done: ${outcome.checked} checked — " +
-        "${outcome.yes} ships, ${outcome.no} does not, ${outcome.unclear} unclear" +
-        (if (outcome.protectedManual > 0) ", ${outcome.protectedManual} manual verdict(s) left untouched" else "") +
-        (if (outcome.sizeRejected > 0) ", ${outcome.sizeRejected} retired for the wrong size" else "") +
-        (if (outcome.siblingsAdded > 0) ", ${outcome.siblingsAdded} right-size replacement(s) added" else "") +
-        (if (outcome.priceCorrected > 0) ", ${outcome.priceCorrected} price(s) corrected from the page" else "") +
-        (if (outcome.blocked) "  [STOPPED EARLY: Amazon was blocking]" else "")
-
 /**
- * The small automatic verification drip that runs every Nth poll cycle.
+ * The hourly shipping step: queues the poll's batch on the shared Amazon browser (see `AmazonChecks`).
  *
- * Three things this must not do, each learned the hard way:
- *
- *  - **Take ingest down with it.** Playwright is the most failure-prone part of this app
- *    (browser launch, profile locks, Amazon's walls), and none of that should stop deals
- *    from being fetched. Hence `runCatching` around the whole thing.
- *  - **Block a dispatcher thread.** Playwright's API is synchronous and a run lasts minutes,
- *    so it goes to `Dispatchers.IO` rather than stalling the poller's thread.
- *  - **Run headless.** Headless reliably walls after ~9 page loads where a headed session
- *    reaches 40-55, and a headless run appeared to cost the profile's accumulated trust.
- *    A visible window every Nth hour is the price of the session staying usable.
- *
- * It also cannot keep up with arrivals and is not meant to -- see `coShippingEveryNPolls`.
+ * It no longer runs the checks itself, so it cannot take ingest down, hold a dispatcher, or collide with
+ * the page cleanup over the profile. It only plans what is due and hands it over; the browser worker works
+ * through the queue at its one pace and handles every browser failure itself.
  */
-private suspend fun verifyPeriodically(repo: DealRepository, app: AppConfig) {
+private suspend fun verifyPeriodically(checks: AmazonChecks, app: AppConfig) {
     withContext(Dispatchers.IO) {
-        runCatching {
-            val cfg = verifyConfig(
-                app,
-                batchSize = app.defaults.coShippingPollBatch,
-                wallWaitMillis = app.defaults.coShippingPollWallWaitMillis,
-            )
-            val outcome = VerifySlot.tryWith(
-                VerifySlot.lockFileFor(cfg.profileDir),
-                // A click or a CLI run already has the profile. Skipping is right: the next
-                // cycle comes around in a few hours and the backlog is not going anywhere.
-                onBusy = {
-                    println("[verify] skipping scheduled run — a verification is already in progress")
-                    null
-                },
-            ) { AmazonVerifier(repo, cfg).run() }
-            if (outcome == null) return@runCatching
-            // Only report when it actually did something; an idle cycle where everything is
-            // decided or in backoff should stay quiet in the log.
-            if (outcome.checked > 0 || outcome.blocked) println(summarize(outcome))
-            if (outcome.blocked) {
-                println("[verify] Amazon blocked this automatic run — backing off until the next scheduled one")
-            }
-        }.onFailure { println("[verify] automatic run failed: ${it.message}") }
+        runCatching { checks.feed(app.defaults.coShippingPollBatch, "verify") }
+            .onFailure { println("[verify] could not queue the automatic checks: ${it.message}") }
     }
 }
 
-/** One cleanup run. Returns true when Amazon blocked it, so the caller backs off. */
-private suspend fun pageCleanupOnce(repo: DealRepository, app: AppConfig): Boolean =
+/**
+ * One page-cleanup round: queues the search-found items whose own page still needs reading. Quiet when
+ * nothing is due. Always returns false now: a block pauses the shared browser, not this loop.
+ */
+private suspend fun pageCleanupOnce(checks: AmazonChecks, repo: DealRepository, app: AppConfig): Boolean =
     withContext(Dispatchers.IO) {
         runCatching {
             val sources = trackingSources(app)
@@ -1031,23 +1026,32 @@ private suspend fun pageCleanupOnce(repo: DealRepository, app: AppConfig): Boole
             ) {
                 return@runCatching false
             }
-            val cfg = verifyConfig(
-                app,
-                batchSize = app.defaults.pageCleanupBatch,
-                wallWaitMillis = app.defaults.coShippingPollWallWaitMillis,
-            )
-            val outcome = VerifySlot.tryWith(
-                VerifySlot.lockFileFor(cfg.profileDir),
-                onBusy = { null },
-            ) { AmazonVerifier(repo, cfg).run(limit = app.defaults.pageCleanupBatch) }
-                ?: return@runCatching false
-            if (outcome.checked > 0 || outcome.blocked) println("[cleanup] " + summarize(outcome))
-            outcome.blocked
+            checks.feed(app.defaults.pageCleanupBatch, "cleanup")
+            false
         }.getOrElse {
-            println("[cleanup] run failed: ${it.message}")
+            println("[cleanup] could not queue the page checks: ${it.message}")
             false
         }
     }
+
+/** How the Amazon profile's browser runs, from config. */
+internal fun amazonBrowserSettings(app: AppConfig) = AmazonBrowserSettings(
+    profileDir = CoShippingConfig().profileDir,
+    pauseMillis = app.defaults.coShippingDelayMillis,
+    jitterMillis = app.defaults.coShippingDelayJitterMillis,
+    maxProfileCacheMb = CoShippingConfig().maxProfileCacheMb,
+)
+
+/** Asks a running app on [port] to queue a verification batch. Its answer, or null when no app answers. */
+private fun askAppToVerify(port: Int, limit: Int): String? = runCatching {
+    val client = java.net.http.HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(3)).build()
+    val req = java.net.http.HttpRequest.newBuilder(java.net.URI("http://127.0.0.1:$port/browser/verify?limit=$limit"))
+        .timeout(java.time.Duration.ofSeconds(30))
+        .POST(java.net.http.HttpRequest.BodyPublishers.noBody())
+        .build()
+    val res = client.send(req, java.net.http.HttpResponse.BodyHandlers.ofString())
+    res.body().takeIf { res.statusCode() == 200 }
+}.getOrNull()
 
 /**
  * Loads the notification language from `app_settings` and saves it there when it changes. A

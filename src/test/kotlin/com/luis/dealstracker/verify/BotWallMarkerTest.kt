@@ -2,6 +2,7 @@ package com.luis.dealstracker.verify
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -111,4 +112,27 @@ class BotWallMarkerTest {
             "the tool's own banner must never satisfy its own wall check",
         )
     }
+
+    @Test
+    fun `a removed listing is not a wall, though it shares the dog with the refusal page`() {
+        // The shape of amazon.com/dp/B0H3PGCDSG on 2026-11-19, as rendered in the browser.
+        val notFound = """
+            <html><head><title>Page Not Found</title></head><body>
+            <a href="/ref=cs_404_logo"><img alt="Sorry! We couldn't find that page. Try searching or go to Amazon's home page."
+                 src="https://images-na.ssl-images-amazon.com/images/G/01/error/title._TTD_.png"></a>
+            <a href="/dogsofamazon/b?ref=cs_404_link"><img src="https://images-na.ssl-images-amazon.com/images/G/01/error/41._TTD_.jpg"></a>
+            Meet the dogs of Amazon
+            </body></html>
+        """.trimIndent()
+        assertTrue(looksNotFound(notFound))
+        assertEquals(emptyList(), botWallMarkers(notFound), "nobody can click past a removed listing")
+
+        val refusal = "<html><head><title>Sorry! Something went wrong!</title></head><body>" +
+            "<a href=\"/ref=cs_503_logo\">SORRY something went wrong on our end</a>" +
+            "<a href=\"/dogsofamazon/b?ref=cs_503_link\">Meet the dogs of Amazon</a></body></html>"
+        assertFalse(looksNotFound(refusal))
+        assertTrue(botWallMarkers(refusal).isNotEmpty(), "the 503 refusal is still a wall")
+        assertTrue(looksNotFound("<img alt=\"Sorry! We couldn\u2019t find that page\">"), "curly apostrophe too")
+    }
 }
+

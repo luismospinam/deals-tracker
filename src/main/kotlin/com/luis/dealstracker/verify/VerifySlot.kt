@@ -80,5 +80,5 @@ object VerifySlot {
     }
 
     /** Lock file for a given Chrome profile directory — co-located with what it protects. */
-    fun lockFileFor(profileDir: String): File = File(File(profileDir), ".dt-verify.lock")
+    fun lockFileFor(profileDir: String): File = com.luis.dealstracker.browser.ProfileLock.fileFor(File(profileDir))
 }

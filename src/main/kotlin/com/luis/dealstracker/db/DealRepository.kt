@@ -1274,6 +1274,25 @@ class DealRepository(
     }
 
     /** A visit that read nothing usable: counts toward backoff, changes nothing else. */
+    /**
+     * Retires a row whose Amazon listing was removed (its page is "Page Not Found").
+     *
+     * Only visibility changes, as with [deactivateStale]: history stays, and a search that lists it again
+     * brings it back. The page counts as read now, so a row brought back that way waits for the usual
+     * recheck instead of being visited on the next feed.
+     */
+    fun retireGoneListing(id: Long, why: String) {
+        ds.connection.use { conn ->
+            conn.prepareStatement(
+                """
+                UPDATE deals SET is_active = FALSE, page_checked_at = now(), page_attempts = 0,
+                                 co_shipping_evidence = ?
+                 WHERE id = ?
+                """.trimIndent(),
+            ).use { st -> st.setString(1, why); st.setLong(2, id); st.executeUpdate() }
+        }
+    }
+
     fun recordPageAttempt(id: Long) {
         ds.connection.use { conn ->
             conn.prepareStatement(
