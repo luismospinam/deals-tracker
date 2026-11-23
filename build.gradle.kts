@@ -70,6 +70,15 @@ application {
     mainClass.set("com.luis.dealstracker.AppKt")
 }
 
+// The app only drives the installed Google Chrome (setChannel("chrome") everywhere in main), so
+// Playwright's own browsers are dead weight. Without this, Playwright.create() downloads every one
+// it is missing (~500MB, Chromium + Firefox + WebKit) inside the browser worker's 120s launch limit:
+// on a slow link the worker kills the download, the next attempt restarts it, and the Amazon
+// browser never starts (2026-11-22, a half-downloaded WebKit after the cache was cleared).
+tasks.named<JavaExec>("run") {
+    environment("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")
+}
+
 tasks.test {
     useJUnitPlatform()
     testLogging {

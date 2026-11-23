@@ -13,14 +13,18 @@
     <!-- The app runs its own hourly poll loop internally, so launchd's only job is to
          keep the single process alive. run-app.sh starts Docker and Postgres if they are
          down (Docker Desktop does not start at login here), then runs ./dt under
-         caffeinate -i so an idle Mac does not sleep through the poll. -->
+         caffeinate -i so an idle Mac does not sleep through the poll.
+
+         launchd itself must not touch the project: under ~/Documents it has no access, and a
+         WorkingDirectory, StandardOutPath or a script path there fails the job with exit 78
+         (EX_CONFIG) before anything runs. So launchd starts only /bin/bash, which has Full Disk
+         Access, and bash does the cd, the logging to logs/app.log and the running. -->
     <key>ProgramArguments</key>
     <array>
-        <string>__PROJECT_DIR__/scripts/run-app.sh</string>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>cd "__PROJECT_DIR__" &amp;&amp; exec /bin/bash scripts/run-app.sh &gt;&gt; logs/app.log 2&gt;&amp;1</string>
     </array>
-
-    <key>WorkingDirectory</key>
-    <string>__PROJECT_DIR__</string>
 
     <key>RunAtLoad</key>
     <true/>
@@ -35,11 +39,5 @@
     <!-- Don't spin if it crashes on startup, e.g. Postgres not up yet. -->
     <key>ThrottleInterval</key>
     <integer>60</integer>
-
-    <!-- logs/app.log, where everything (and every grep in the docs) already looks. -->
-    <key>StandardOutPath</key>
-    <string>__PROJECT_DIR__/logs/app.log</string>
-    <key>StandardErrorPath</key>
-    <string>__PROJECT_DIR__/logs/app.log</string>
 </dict>
 </plist>

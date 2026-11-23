@@ -10,21 +10,19 @@
     <string>com.luis.dealstracker.watchdog</string>
 
     <!-- Every 15 minutes: posts to Discord if the app stops collecting prices. A separate job
-         because the app cannot report its own death. -->
+         because the app cannot report its own death.
+
+         launchd only starts /bin/bash, which does the cd and the logging: launchd has no access
+         to ~/Documents, so a WorkingDirectory or log path there fails the job with exit 78.
+         See com.luis.dealstracker.plist.template. -->
     <key>ProgramArguments</key>
     <array>
-        <string>__PROJECT_DIR__/scripts/watchdog.sh</string>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>cd "__PROJECT_DIR__" &amp;&amp; exec /bin/bash scripts/watchdog.sh &gt;&gt; logs/watchdog.log 2&gt;&amp;1</string>
     </array>
-
-    <key>WorkingDirectory</key>
-    <string>__PROJECT_DIR__</string>
 
     <key>StartInterval</key>
     <integer>900</integer>
-
-    <key>StandardOutPath</key>
-    <string>__PROJECT_DIR__/logs/watchdog.log</string>
-    <key>StandardErrorPath</key>
-    <string>__PROJECT_DIR__/logs/watchdog.log</string>
 </dict>
 </plist>

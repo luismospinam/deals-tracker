@@ -1881,7 +1881,7 @@ Things learned by probing the live APIs that are easy to get wrong:
 ```
 
 The script fills this machine's project path into the plist templates, so no absolute
-paths are committed. It installs two jobs:
+paths are committed. It installs three jobs:
 
 - **`com.luis.dealstracker`** runs `scripts/run-app.sh`: it starts Docker Desktop and Postgres if
   they are down (Docker is not set to start at login), then runs the app under `caffeinate -i`.
@@ -1894,8 +1894,19 @@ paths are committed. It installs two jobs:
   from sleep with an old last poll does not post a false alarm. Its rules are tested by
   `scripts/test-watchdog.sh`; `scripts/watchdog.sh --dry-run` shows what it would do now.
 
-Logs: `logs/app.log` and `logs/watchdog.log`. The watchdog cannot run while the Mac sleeps, so a
-sleep shows up as an alert on waking only if polling does not resume.
+- **`com.luis.dealstracker.tunnel`** runs `scripts/run-tunnel.sh` (below), started at login and
+  again whenever it exits.
+
+Logs: `logs/app.log`, `logs/watchdog.log` and `logs/tunnel-watch.log`. The watchdog cannot run while
+the Mac sleeps, so a sleep shows up as an alert on waking only if polling does not resume.
+
+**The project lives under `~/Documents`, which macOS guards.** launchd itself cannot read it, so each
+job starts only `/bin/bash -c 'cd <project> && exec ... >> logs/<job>.log'` and lets bash do the rest.
+A `WorkingDirectory`, `StandardOutPath` or script path in the project fails the job with exit 78
+(EX_CONFIG) before anything runs or logs (2026-11-22). Two grants are needed, once: `/bin/bash` in
+System Settings > Privacy & Security > Full Disk Access, and the "java would like to access files in
+your Documents folder" prompt on the first launchd start answered with Allow. Until it is, the JVM
+hangs at boot with nothing in the log.
 
 ### The tunnel
 
@@ -1903,12 +1914,14 @@ The phone reaches the app through a Cloudflare quick tunnel, which needs no acco
 `trycloudflare.com` address. Cloudflare can forget such a tunnel after a network outage; cloudflared
 then retries for ever with "Unauthorized: Tunnel not found" while looking healthy. `scripts/run-tunnel.sh`
 keeps it alive: it checks every minute, replaces a tunnel Cloudflare has forgotten (or a cloudflared
-that exited), and posts the new address to the health Discord channel. It is not a launchd job; start
-it by hand:
+that exited), and posts the new address to the health Discord channel. It runs as the
+`com.luis.dealstracker.tunnel` launchd job; by hand, outside launchd:
 
     nohup caffeinate -i scripts/run-tunnel.sh > logs/tunnel-watch.log 2>&1 &
 
-A tunnel that is already up is adopted, so starting the script does not change the address.
+A tunnel that is already up is adopted, so starting the script does not change the address. To hand a
+running tunnel to launchd without a new address, stop the hand-started script with `kill -9`: a plain
+kill runs its trap, which stops cloudflared too.
 cloudflared's own output is `logs/tunnel.log`. The rules are tested by `scripts/test-tunnel.sh`.
 
 ## Secrets

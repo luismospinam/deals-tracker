@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template. Do not edit the __PLACEHOLDERS__ by hand - run scripts/install-launchd.sh.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.luis.dealstracker.tunnel</string>
+
+    <!-- The Cloudflare quick tunnel the phone reaches the app through. run-tunnel.sh loops for
+         ever, replaces a tunnel Cloudflare forgot, and posts each new address to Discord; launchd
+         starts it at login and again if it dies. A cloudflared that outlives the script and is
+         still registered is adopted on the next start, so a restart keeps the address.
+
+         launchd only starts /bin/bash, which does the cd and the logging: launchd has no access
+         to ~/Documents, so a WorkingDirectory or log path there fails the job with exit 78.
+         See com.luis.dealstracker.plist.template. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>cd "__PROJECT_DIR__" &amp;&amp; exec /bin/bash scripts/run-tunnel.sh &gt;&gt; logs/tunnel-watch.log 2&gt;&amp;1</string>
+    </array>
+
+    <!-- launchd's PATH is /usr/bin:/bin:/usr/sbin:/sbin; cloudflared is a Homebrew install. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- The script never exits on its own, so any exit is a reason to start it again. -->
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+</dict>
+</plist>
