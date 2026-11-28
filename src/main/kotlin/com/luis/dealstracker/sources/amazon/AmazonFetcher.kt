@@ -7,6 +7,9 @@ import com.luis.dealstracker.browser.JobResult
 import com.luis.dealstracker.browser.OnHuman
 import com.luis.dealstracker.browser.Priority
 import com.luis.dealstracker.sources.PoliteHttp
+import com.luis.dealstracker.sources.RequestTally
+import com.luis.dealstracker.sources.failureReason
+import com.luis.dealstracker.sources.tallyReason
 import com.luis.dealstracker.verify.AmazonBrowser
 import com.luis.dealstracker.verify.AmazonBrowserSettings
 import com.luis.dealstracker.verify.botWallMarkers
@@ -16,6 +19,7 @@ import com.microsoft.playwright.options.Cookie
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 
 /**
@@ -89,7 +93,7 @@ internal class AmazonFetcher(
      */
     suspend fun html(url: String, expect: String? = null): String? {
         val direct = fetchDirect(url)
-        if (direct != null) return direct
+        direct.body?.let { return it }
 
         if (!allowBrowser) {
             println("[$logPrefix] blocked and browser fallback is off; skipping $url")
@@ -101,8 +105,15 @@ internal class AmazonFetcher(
             println("[$logPrefix] the browser was already walled this run; skipping $url")
             return null
         }
-        return fetchViaBrowser(url, expect)
+        val viaBrowser = fetchViaBrowser(url, expect)
+        // The page was read after all, so the refused plain request lost nothing: take it back
+        // off the run's failure count (see RequestTally.recovered).
+        if (viaBrowser != null) direct.tallied?.let { currentCoroutineContext()[RequestTally]?.recovered(it) }
+        return viaBrowser
     }
+
+    /** What the plain request gave: the page, or null, and the reason the run's tally counted it failed. */
+    private class Direct(val body: String?, val tallied: String? = null)
 
     /**
      * The cheap path. Null means "do not trust this response", not necessarily an error.
@@ -111,7 +122,7 @@ internal class AmazonFetcher(
      * for the Colombian retailers, and amazon.com honours it by serving Spanish — which would
      * change the very strings the extractor matches on.
      */
-    private suspend fun fetchDirect(url: String): String? {
+    private suspend fun fetchDirect(url: String): Direct {
         pace()
 
         val result = try {
@@ -133,21 +144,21 @@ internal class AmazonFetcher(
             )
         } catch (e: Exception) {
             println("[$logPrefix] $url failed: ${e.message}")
-            return null
+            return Direct(null, failureReason(e))
         }
 
         val body = result.body
         if (body == null || !result.ok) {
             println("[$logPrefix] $url -> HTTP ${result.status}")
-            return null
+            return Direct(null, tallyReason(result))
         }
 
         val walls = botWallMarkers(body)
         if (walls.isNotEmpty()) {
             println("[$logPrefix] throttled by Amazon (${walls.first()}) on $url")
-            return null
+            return Direct(null)
         }
-        return body
+        return Direct(body)
     }
 
     /**

@@ -204,6 +204,31 @@ counts as hung. One left unfinished by a restart does not count. A source not tr
 schedule plus an hour is **overdue**, but only while the poller is visibly running, so a Mac that
 slept blames no source.
 
+**A source can also be half broken**: still returning items while the store refuses most requests.
+Fullhogar answered HTTP 429 to 4 of its 5 collections on 16 of 19 runs (2026-11-22), and health said
+"ok", because a run with any items counted as good. Every request an adapter makes through
+`PoliteHttp` is now counted against its run (`sources.RequestTally`, a coroutine-context element, so no
+adapter had to change). `fetch_runs` keeps `requests`, `failed_requests` and `failure_note` (`V49`). A
+run that returned items but lost **at least a quarter** of its requests (`LOSSY_SHARE`) is *lossy*.
+Lossy and empty runs make one streak, and a streak of lossy runs reaches the same threshold to
+alert as **losing requests**, with how many were lost and why ("the last lost 4 of 5 requests: HTTP 429 ×4").
+A quarter catches one dead collection out of five. It ignores one search term in thirty timing out.
+A 404 is an answer, not a failure. So is a status an endpoint gives when it has worked:
+VTEX Intelligent Search answers 406 with a good body every time, and the VTEX adapters pass
+`fineStatuses = INTELLIGENT_SEARCH_OK` so those are counted fine (without it, the first day raised a
+false "losing requests" on Exito, "62 of 121 requests failed: HTTP 406 ×62"). And a refused request whose page the adapter then
+reads another way lost nothing: Amazon's plain requests are mostly refused with a 503 and the same
+page is read through the browser profile, so `AmazonFetcher` calls `RequestTally.recovered` after a
+browser read succeeds (without it, every Amazon run read as "39 of 44 requests failed: HTTP 503 ×39").
+A refusal the browser could not read either still counts. Runs from before `V49`, and the Amazon browser (which does not go
+through `PoliteHttp`), are judged by their items alone.
+
+**A store that rate-limits is asked less, not more.** `PoliteHttp` honours a `Retry-After` of up to
+60s once per request. If the store still refuses after that wait, or asks for longer, the host is
+left alone for the wait it asked for (one minute to 30), and its other requests fail at once without
+being sent. Before this, three backed-off tries per collection, 2.4s and 4.8s apart, hit Fullhogar
+fifteen times an hour against its `retry-after: 60`.
+
 A source that breaks alerts once, with a desktop banner and a Discord post
 (`DISCORD_HEALTH_WEBHOOK_URL`, or the watch digest's channel). It alerts once more when it works
 again. The alerted set is kept in `app_settings`, so a restart does not repeat an alert. The Config
@@ -1670,14 +1695,21 @@ to do in it), results and alert events. That is deliberate, so it can move into 
 
 | what goes wrong | what happens | alert |
 |---|---|---|
-| Chrome will not start (profile locked, a Chrome you opened on the profile, Chrome missing) | retries at 30s, doubling to every 15 min; work stays queued; a click is told at once | after 3 failed starts |
+| Chrome will not start (profile locked, a Chrome you opened on the profile, Chrome missing, the profile folder unwritable) | checked before each start, so these fail at once with the reason; retries at 30s, doubling to every 15 min; work stays queued; a click is told at once | after 3 failed starts |
 | Chrome crashes, or its window is closed, mid-check | a fresh Chrome; that check runs again once | after 4 restarts in an hour |
 | a check hangs past its limit (150s; 120s for a fetch) | the watchdog kills Chrome's processes, the check fails and backs off, the next gets a fresh Chrome | — |
-| it stays hung even after the kill | the frozen thread is abandoned, a new worker thread takes over | at once |
+| it stays hung even after the kill | the frozen thread is abandoned, a new worker thread takes over; a launch is reported by the step it froze on (opening the profile folder, starting Playwright, starting Chrome) | at once |
 | Amazon shows its "Continue shopping" check, or the delivery country is lost | the queue pauses with the window on that page; it resumes within seconds of you clearing it, or tries again after an hour; the check that hit it runs again. A missing country cookie first gets a reload of amazon.com and 10s to come back | once the pause has lasted a minute |
 | checks fail while Chrome is fine (database, a bug) | Chrome is kept; each failed row is recorded as an attempt so it backs off | after 5 in a row |
 | Chrome has been up 12 hours | closed and reopened between checks; the profile cache is trimmed while it is closed | — |
 | Chrome's own lock is left behind by a crash | removed when no process holds the profile (the "Opening in existing browser session" error) | — |
+
+**Playwright never downloads browsers here.** Every Playwright start in the app goes through
+`browser.playwrightForInstalledChrome()`, which sets `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD`. The app only
+drives the installed Google Chrome, but a plain `Playwright.create()` downloads each bundled browser it
+finds missing, about 500MB, before returning. After the cache was cleared on 2026-11-22, that download ran
+inside the 120s launch limit on a slow link: it was killed half-way, started again on the next attempt,
+and the Amazon browser did not start for hours.
 
 Alerts go to the ops channel: a desktop banner and the Discord health webhook (`DISCORD_HEALTH_WEBHOOK_URL`,
 else the watch digest's). Each incident is posted once, reminded every 2 hours while it lasts, and

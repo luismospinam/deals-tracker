@@ -1479,15 +1479,24 @@ class DealRepository(
             }
         }
 
-    fun finishRun(runId: Long, itemCount: Int, newCount: Int, error: String?) {
+    /** [requests]: how the run's HTTP requests went; null, or none made, leaves the columns null. */
+    fun finishRun(
+        runId: Long, itemCount: Int, newCount: Int, error: String?,
+        requests: com.luis.dealstracker.sources.RequestCounts? = null,
+    ) {
+        val counted = requests?.takeIf { it.requests > 0 }
         ds.connection.use { conn ->
             conn.prepareStatement(
-                "UPDATE fetch_runs SET finished_at = now(), item_count = ?, new_count = ?, error = ? WHERE id = ?",
+                "UPDATE fetch_runs SET finished_at = now(), item_count = ?, new_count = ?, error = ?, " +
+                    "requests = ?, failed_requests = ?, failure_note = ? WHERE id = ?",
             ).use { st ->
                 st.setInt(1, itemCount)
                 st.setInt(2, newCount)
                 st.setString(3, error)
-                st.setLong(4, runId)
+                st.setObject(4, counted?.requests, java.sql.Types.INTEGER)
+                st.setObject(5, counted?.failed, java.sql.Types.INTEGER)
+                st.setString(6, counted?.note())
+                st.setLong(7, runId)
                 st.executeUpdate()
             }
         }
@@ -1517,7 +1526,7 @@ class DealRepository(
         ds.connection.use { conn ->
             conn.prepareStatement(
                 """
-                SELECT source, started_at, finished_at, item_count, error FROM (
+                SELECT source, started_at, finished_at, item_count, error, requests, failed_requests, failure_note FROM (
                     SELECT *, row_number() OVER (PARTITION BY source ORDER BY started_at DESC) AS rn FROM fetch_runs
                      WHERE started_at > now() - interval '30 days'
                 ) r WHERE rn <= ? ORDER BY source, started_at DESC
@@ -1532,6 +1541,9 @@ class DealRepository(
                             finishedAt = rs.getTimestamp("finished_at")?.toInstant(),
                             items = rs.getInt("item_count"),
                             error = rs.getString("error"),
+                            requests = rs.getInt("requests").takeIf { !rs.wasNull() },
+                            failedRequests = rs.getInt("failed_requests").takeIf { !rs.wasNull() },
+                            failureNote = rs.getString("failure_note"),
                         )
                     }
                     out

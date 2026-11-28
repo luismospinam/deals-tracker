@@ -33,7 +33,7 @@ fun main(args: Array<String>) {
     val headed = args.contains("--headed")
     ProbeConfig.outDir.mkdirs()
 
-    Playwright.create().use { pw ->
+    com.luis.dealstracker.browser.playwrightForInstalledChrome().use { pw ->
         val browser = pw.chromium().launch(
             BrowserType.LaunchOptions().setChannel("chrome").setHeadless(!headed),
         )

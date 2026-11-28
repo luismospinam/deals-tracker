@@ -169,6 +169,20 @@ internal fun signInEndingAlert(ends: Instant, zone: java.time.ZoneId): Pair<Stri
         "Sign in again before then, at the Mac: $EXITO_SIGNIN_COMMAND -- a Chrome window opens; sign in to Exito there."
 }
 
+/**
+ * What a renewal did to the refresh token, for the log: [before] and [after] are its cookie expiries in epoch
+ * seconds (a value of 0 or less is a session cookie), [after] null when the cookie is gone. Dates only, never values.
+ */
+internal fun refreshTokenAfterRenewal(before: Double?, after: Double?): String {
+    fun at(secs: Double) = Instant.ofEpochSecond(secs.toLong())
+    return when {
+        after == null -> "the renewal REMOVED the refresh token: the sign-in will not renew again until you sign in"
+        after <= 0 -> "the renewal made the refresh token a session cookie: it is lost when the browser closes, and the sign-in with it"
+        before != null && before > 0 && after.toLong() == before.toLong() -> "the refresh token is unchanged; the sign-in still runs until ${at(after)}"
+        else -> "the renewal replaced the refresh token; the sign-in now runs until ${at(after)}"
+    }
+}
+
 /** What a refresh answer with no verdict looked like, for the log: field names only, since values can be tokens. */
 internal fun refreshAnswerShape(contentType: String?, fields: Set<String>?): String =
     if (fields == null) "not JSON (${contentType?.substringBefore(';') ?: "no content type"}): a check page, not VTEX ID"
@@ -230,7 +244,7 @@ class ExitoSessionProbe(
      */
     private fun openCart(profile: File, cartId: String) {
         println("[exito] opening the cart ending …${cartId.takeLast(6)} by link, in a browser that has its own different cart")
-        Playwright.create().use { pw ->
+        com.luis.dealstracker.browser.playwrightForInstalledChrome().use { pw ->
             val ctx = pw.chromium().launchPersistentContext(
                 Paths.get(profile.absolutePath),
                 exitoLaunchOptions(headless),
@@ -263,7 +277,7 @@ class ExitoSessionProbe(
 
     private fun read(profile: File) {
         println("[exito] profile ${profile.absolutePath} (${if (headless) "headless" else "headed"})")
-        Playwright.create().use { pw ->
+        com.luis.dealstracker.browser.playwrightForInstalledChrome().use { pw ->
             val ctx = pw.chromium().launchPersistentContext(
                 Paths.get(profile.absolutePath),
                 exitoLaunchOptions(headless),
@@ -381,6 +395,11 @@ class ExitoSessionProbe(
             val after = runCatching { f["refreshAfter"]?.jsonPrimitive?.contentOrNull }.getOrNull()
             if (status != null || after != null) println("[exito]   status=$status, refreshAfter=$after")
         }
+        // What the renewal left of the 30-day sign-in. On 2026-11-24 the refresh token was gone the morning
+        // after a renewal that answered Success, while the one on 2026-11-19 had kept it; this line says
+        // whether the answer replaced it, made it a session cookie (dropped when the browser closes) or removed it.
+        val left = ctx.cookies().filter { it.name == "vid_rt" }.maxByOrNull { it.expires ?: 0.0 }
+        println("[exito]   ${refreshTokenAfterRenewal(refresh.expires, left?.let { it.expires ?: -1.0 })}")
     }
 
     /**

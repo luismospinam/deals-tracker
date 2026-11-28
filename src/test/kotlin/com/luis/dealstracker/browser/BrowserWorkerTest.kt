@@ -197,6 +197,32 @@ class BrowserWorkerTest {
     }
 
     @Test
+    fun `a launch that freezes is reported by the step it froze on`() {
+        // The first launch blocks where macOS would hold it on an access prompt, and abort() does not free it.
+        val frozen = object : BrowserEngine<FakeSession> {
+            @Volatile var step: String? = null
+            val launches = AtomicInteger()
+            override fun launchStep() = step
+            override fun launch(): FakeSession {
+                if (launches.incrementAndGet() == 1) {
+                    step = LaunchStep.PROFILE
+                    Thread.sleep(30_000)
+                }
+                step = null
+                return FakeSession(launches.get())
+            }
+        }
+        val w = BrowserWorker(
+            "test", frozen, fast.copy(launchTimeoutMillis = 50),
+            onEvent = { events += it }, log = {}, isSessionLost = { false },
+        ).also { workers += it; it.start() }
+        assertEquals(JobResult.Done(1), w.submit(job { 1 }).await())
+        eventually("stuck alert") { events.any { it.kind == IncidentKind.STUCK && !it.recovered } }
+        val alert = events.first { it.kind == IncidentKind.STUCK && !it.recovered }.detail
+        assertTrue(alert.contains("starting the browser: ${LaunchStep.PROFILE}"), alert)
+    }
+
+    @Test
     fun `a browser that will not start is retried, a click hears so at once, and recovery is announced`() {
         engine.failNext.set(4)
         val w = worker()

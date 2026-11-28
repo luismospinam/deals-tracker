@@ -28,6 +28,10 @@ import java.util.concurrent.ConcurrentHashMap
  *  4. **Chrome's own singleton lock** left behind by a crash, with nothing holding it. Removed, since that
  *     is what makes Chrome answer "Opening in existing browser session" and exit, the error behind the three
  *     failed cleanup runs on 2026-11-18.
+ *
+ * Before all of that, [preflightProblem]: Chrome installed, the profile folder writable. And while it runs,
+ * [launchStep] says which step it is on, so a launch the watchdog has to kill is reported by what it was
+ * waiting on, not only as "starting the browser".
  */
 class ChromeEngine(
     private val profileDir: File,
@@ -38,9 +42,23 @@ class ChromeEngine(
     private val beforeLaunch: (File) -> Unit = {},
     private val launchTimeoutMillis: Long = 90_000,
     private val log: (String) -> Unit = ::println,
+    private val chrome: File = INSTALLED_CHROME,
 ) : BrowserEngine<ChromeSession> {
 
-    override fun launch(): ChromeSession {
+    @Volatile
+    private var step: String? = null
+
+    override fun launchStep(): String? = step
+
+    override fun launch(): ChromeSession = try {
+        step = LaunchStep.PROFILE
+        preflightProblem(chrome, profileDir)?.let { throw LaunchFailure(it) }
+        launchChecked()
+    } finally {
+        step = null
+    }
+
+    private fun launchChecked(): ChromeSession {
         runCatching { beforeLaunch(profileDir) }.onFailure { log("[browser] pre-launch step failed: ${it.message}") }
         val held = ProfileLock.acquire(profileDir)
             ?: throw LaunchFailure(
@@ -58,8 +76,10 @@ class ChromeEngine(
                 ?.let { log("[browser] removed Chrome's stale lock files: ${it.joinToString()}") }
 
             val before = ChromeProcesses.children()
-            val pw = Playwright.create()
+            step = LaunchStep.PLAYWRIGHT
+            val pw = playwrightForInstalledChrome()
             val driver = ChromeProcesses.children() - before
+            step = LaunchStep.CHROME
             try {
                 val options = BrowserType.LaunchPersistentContextOptions()
                     .setChannel("chrome")

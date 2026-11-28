@@ -478,7 +478,8 @@ class BrowserWorker<S : BrowserSession>(
                 if (op != null && !op.killed && now > op.deadline) {
                     op.killed = true
                     op.killedAt = now
-                    log("[$name] \"${op.label}\" ran past ${(op.deadline - op.startedAt) / 1000}s — killing the browser")
+                    op.step = if (op.session == null && op.entry == null) engine.launchStep() else null
+                    log("[$name] \"${op.described()}\" ran past ${(op.deadline - op.startedAt) / 1000}s — killing the browser")
                     runCatching { op.session?.kill() ?: engine.abort() }
                 } else if (op != null && op.killed && now > op.killedAt + config.abandonAfterMillis) {
                     abandon(op)
@@ -502,15 +503,15 @@ class BrowserWorker<S : BrowserSession>(
     private fun abandon(op: Op) {
         synchronized(lock) {
             if (op.gen != generation || running !== op) return
-            log("[$name] \"${op.label}\" is still stuck after the browser was killed — starting a new worker thread")
+            log("[$name] \"${op.described()}\" is still stuck after the browser was killed — starting a new worker thread")
             generation++
             running = null
             op.entry?.let { complete(it, JobResult.Failed(JobTimeout("${op.label} froze and was abandoned"))) }
             session = null
-            noteLoss("\"${op.label}\" froze")
+            noteLoss("\"${op.described()}\" froze")
             setState(WorkerState.STARTING, "restarting after a frozen step")
             startThread()
-            raise(IncidentKind.STUCK, "\"${op.label}\" froze and did not recover after the browser was killed. A fresh worker took over.")
+            raise(IncidentKind.STUCK, "\"${op.described()}\" froze and did not recover after the browser was killed. A fresh worker took over.")
         }
     }
 
@@ -647,6 +648,11 @@ class BrowserWorker<S : BrowserSession>(
     ) {
         @Volatile var killed = false
         @Volatile var killedAt = 0L
+
+        /** For a launch: the engine's step when the watchdog caught it overrunning (see [BrowserEngine.launchStep]). */
+        @Volatile var step: String? = null
+
+        fun described(): String = step?.let { "$label: $it" } ?: label
     }
 
     private class HumanState<S>(val ask: HumanAsk<S>, val since: Long, val until: Long, var nextProbe: Long)
@@ -715,6 +721,9 @@ interface BrowserEngine<S : BrowserSession> {
 
     /** Ends a launch that hangs. Called from the watchdog thread. */
     fun abort() {}
+
+    /** The step a launch in progress is on, for a stuck launch's report; null when not launching. */
+    fun launchStep(): String? = null
 }
 
 class LaunchFailure(message: String, cause: Throwable? = null) : RuntimeException(message, cause)

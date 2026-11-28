@@ -216,18 +216,23 @@ class IngestService(
 
     suspend fun run(provider: ProviderConfig): IngestReport {
         val runId = repo.startRun(provider.id)
+        // Counts every request the adapter makes through PoliteHttp, so a run that lost most of them is
+        // told apart from a clean one even though both finish with items (see RequestTally).
+        val tally = com.luis.dealstracker.sources.RequestTally()
         try {
             val source = registry.forType(provider.type)
-            val fetched = source.fetch(withWatchTerms(provider), app, http)
+            val fetched = kotlinx.coroutines.withContext(tally) { source.fetch(withWatchTerms(provider), app, http) }
             val deals = applyAgeLimit(provider, applyCategoryExclusions(provider, applyExclusions(provider, fetched)))
             val report = ingest(provider, deals)
             runCatching { afterCrawl(provider) }.onFailure { println("[${provider.id}] after-crawl step failed: ${it.message}") }
-            repo.finishRun(runId, report.fetched, report.newDeals, null)
+            val counts = tally.counts()
+            repo.finishRun(runId, report.fetched, report.newDeals, null, counts)
             println(report.summary())
+            if (counts.failed > 0) println("[${provider.id}] ${counts.failed} of ${counts.requests} requests failed: ${counts.note()}")
             return report
         } catch (e: Exception) {
             val message = e.message ?: e::class.simpleName ?: "unknown error"
-            repo.finishRun(runId, 0, 0, message)
+            repo.finishRun(runId, 0, 0, message, tally.counts())
             throw e
         }
     }

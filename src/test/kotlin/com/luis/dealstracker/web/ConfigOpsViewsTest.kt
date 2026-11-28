@@ -110,4 +110,19 @@ class ConfigOpsViewsTest {
         assertTrue(html.contains("DISCORD_PROMOS_WEBHOOK_URL"), "its channel is reported with the others")
         assertFalse(render().contains("/config/promos/1/"))
     }
+
+    @Test
+    fun `a source losing requests is shown as not fine, with how many and why`() {
+        val lossy = SourceHealth(
+            "fullhogar", HealthStatus.LOSSY, 3, 3, t.minusSeconds(3 * 3600), t, 23, null,
+            lastFailedRequests = 4, lastRequests = 5, lastFailureNote = "HTTP 429 ×4", lastLossy = true,
+        )
+        val once = lossy.copy(status = HealthStatus.DEGRADED, badStreak = 1)
+        val html = render(health = mapOf("fullhogar" to lossy, "exito" to once))
+        assertTrue(html.contains("<span class=\"co-no\">losing requests</span>"), html)
+        assertTrue(html.contains("<span class=\"co-unk\">last run lost requests</span>"))
+        assertTrue(html.contains("3 runs in a row lost requests; the last lost 4 of 5 requests: HTTP 429 ×4"))
+        val es = com.luis.dealstracker.i18n.I18n.with(com.luis.dealstracker.i18n.Lang.ES) { render(health = mapOf("fullhogar" to lossy)) }
+        assertTrue(es.contains("perdiendo solicitudes") && es.contains("la última perdió 4 de 5 solicitudes"), es)
+    }
 }

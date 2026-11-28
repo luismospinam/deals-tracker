@@ -183,7 +183,7 @@ class VtexGrocerySource(
 
     private suspend fun facets(cfg: ProviderConfig, base: String, region: String, path: String, http: PoliteHttp): Facets? {
         val result = try {
-            http.get(facetsUrl(base, region, path), mapOf("Accept" to "application/json"))
+            http.get(facetsUrl(base, region, path), mapOf("Accept" to "application/json"), fineStatuses = INTELLIGENT_SEARCH_OK)
         } catch (e: Exception) {
             println("[${cfg.id}] facets for $path failed: ${e.message}")
             return null
@@ -237,7 +237,7 @@ class VtexGrocerySource(
         http: PoliteHttp,
     ): List<VtexProduct>? {
         val result = try {
-            http.get(searchUrl(base, region, path, page), mapOf("Accept" to "application/json"))
+            http.get(searchUrl(base, region, path, page), mapOf("Accept" to "application/json"), fineStatuses = INTELLIGENT_SEARCH_OK)
         } catch (e: Exception) {
             println("[${cfg.id}] $path page $page failed: ${e.message}")
             return null
@@ -322,3 +322,10 @@ internal data class IsFacet(val name: String? = null, val values: List<IsFacetVa
 /** `key` is the facet level (`category-2`); `value` the slug (`despensa`). */
 @Serializable
 internal data class IsFacetValue(val key: String? = null, val value: String = "", val quantity: Int = 0)
+
+/**
+ * What VTEX Intelligent Search answers when it has worked: HTTP 406, with a good body (see the
+ * [VtexGrocerySource] class comment). Passed to [com.luis.dealstracker.sources.PoliteHttp.get] so a run's
+ * request count does not read every such answer as a failure.
+ */
+internal val INTELLIGENT_SEARCH_OK = setOf(406)

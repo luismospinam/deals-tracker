@@ -180,4 +180,20 @@ class ExitoSessionTest {
         assertTrue("--disable-blink-features=AutomationControlled" in opts.args)
         assertEquals("chrome", opts.channel, "Playwright's Chrome, whose cookie key the saved profile uses")
     }
+
+    @Test
+    fun `what a renewal did to the refresh token is said, by date only`() {
+        val dec17 = java.time.Instant.parse("2026-12-17T13:07:09Z").epochSecond.toDouble()
+        val dec24 = java.time.Instant.parse("2026-12-24T10:00:00Z").epochSecond.toDouble()
+        kotlin.test.assertEquals(
+            "the refresh token is unchanged; the sign-in still runs until 2026-12-17T13:07:09Z",
+            refreshTokenAfterRenewal(dec17, dec17),
+        )
+        kotlin.test.assertEquals(
+            "the renewal replaced the refresh token; the sign-in now runs until 2026-12-24T10:00:00Z",
+            refreshTokenAfterRenewal(dec17, dec24),
+        )
+        kotlin.test.assertTrue(refreshTokenAfterRenewal(dec17, -1.0).contains("session cookie"))
+        kotlin.test.assertTrue(refreshTokenAfterRenewal(dec17, null).contains("REMOVED"))
+    }
 }

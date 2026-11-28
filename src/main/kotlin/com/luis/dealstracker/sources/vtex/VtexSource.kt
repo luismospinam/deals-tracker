@@ -131,7 +131,11 @@ class VtexSource : DealSource {
                     }
 
                     val result = try {
-                        http.get(url, mapOf("Accept" to "application/json"))
+                        http.get(
+                            url,
+                            mapOf("Accept" to "application/json"),
+                            fineStatuses = if (intelligentSearch) INTELLIGENT_SEARCH_OK else emptySet(),
+                        )
                     } catch (e: Exception) {
                         println("[${cfg.id}] ${target.label} page $page failed: ${e.message}")
                         break

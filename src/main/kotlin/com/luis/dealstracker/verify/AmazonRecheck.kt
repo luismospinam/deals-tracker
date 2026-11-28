@@ -27,7 +27,7 @@ fun main(args: Array<String>) {
     val profile = File(".amazon-profile")
     require(profile.exists()) { "no profile at ${profile.path} — run the `assisted` task first" }
 
-    Playwright.create().use { pw ->
+    com.luis.dealstracker.browser.playwrightForInstalledChrome().use { pw ->
         val ctx = pw.chromium().launchPersistentContext(
             Paths.get(profile.absolutePath),
             BrowserType.LaunchPersistentContextOptions()

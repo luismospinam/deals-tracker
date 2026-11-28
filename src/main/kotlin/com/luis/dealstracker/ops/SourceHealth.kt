@@ -12,10 +12,29 @@ data class RunRow(
     val finishedAt: Instant?,
     val items: Int,
     val error: String?,
+    /** HTTP requests the run made through PoliteHttp, and how many failed; null before V49 or with none. */
+    val requests: Int? = null,
+    val failedRequests: Int? = null,
+    /** The commonest failures, e.g. "HTTP 429 ×4". */
+    val failureNote: String? = null,
 ) {
     /** A finished run that brought nothing back, or failed: a store that blocked us usually looks like this. */
     val bad: Boolean get() = finishedAt != null && (error != null || items == 0)
+
+    /**
+     * A finished run that returned items but lost at least [share] of its requests: a store refusing
+     * most collections or search terms while one or two still answer. Fullhogar did this on 16 of 19
+     * runs (2026-11-22) while health said "ok".
+     */
+    fun lossy(share: Double): Boolean {
+        val total = requests ?: return false
+        val failed = failedRequests ?: return false
+        return finishedAt != null && !bad && total > 0 && failed >= total * share
+    }
 }
+
+/** The share of a run's requests that, failed, make it [RunRow.lossy]. One dead collection of five is enough. */
+const val LOSSY_SHARE = 0.25
 
 enum class HealthStatus(val unhealthy: Boolean) {
     OK(false),
@@ -23,6 +42,8 @@ enum class HealthStatus(val unhealthy: Boolean) {
     DEGRADED(false),
     /** The last [SourceHealth.threshold] runs all came back empty or failed, or one has hung. */
     FAILING(true),
+    /** The last [SourceHealth.threshold] runs each lost a share of their requests, though some returned items. */
+    LOSSY(true),
     /** The poller is running but this source has not been tried for well past its schedule. */
     OVERDUE(true),
     PAUSED(false),
@@ -44,6 +65,12 @@ data class SourceHealth(
     val lastError: String?,
     /** A run that started this long ago and never finished, when that is why it is failing. */
     val hungSince: Instant? = null,
+    /** The latest finished run's failed and total requests, and why, when it lost any. */
+    val lastFailedRequests: Int? = null,
+    val lastRequests: Int? = null,
+    val lastFailureNote: String? = null,
+    /** Whether the latest finished run lost a share of its requests while returning items. */
+    val lastLossy: Boolean = false,
 )
 
 /**
@@ -70,6 +97,10 @@ internal val HUNG_AFTER: Duration = Duration.ofHours(3)
  * [failAfter] in a row; a scheduled crawl runs two or three times a day, so two in a row there
  * (a day of missing shelf prices) is already worth hearing about.
  *
+ * A run that returned items but lost at least [lossyShare] of its requests counts towards the same streak:
+ * a store refusing four of five collections is as broken as one refusing all five, just quieter. The
+ * streak is LOSSY rather than FAILING when any of its latest [threshold] runs returned items.
+ *
  * Unfinished runs are skipped -- almost all are the app restarted mid-crawl -- except the newest
  * one, when it started after [bootedAt] and is older than [HUNG_AFTER]: a crawl stuck that long
  * blocks every source behind it, while one started before this boot was cut short by the restart.
@@ -86,22 +117,28 @@ internal fun assessSource(
     pollerAliveAt: Instant?,
     now: Instant,
     bootedAt: Instant = Instant.EPOCH,
+    lossyShare: Double = LOSSY_SHARE,
 ): SourceHealth {
     val scheduled = runWindows(provider) != null || runAtHours(provider) != null
     val threshold = if (scheduled) minOf(2, failAfter) else failAfter
     val finished = runs.filter { it.finishedAt != null }
-    val streak = finished.takeWhile { it.bad }.size
+    val impaired = finished.takeWhile { it.bad || it.lossy(lossyShare) }
+    val streak = impaired.size
     val last = finished.firstOrNull()
-    val lastOk = finished.firstOrNull { !it.bad }?.finishedAt
+    val lastOk = finished.firstOrNull { !it.bad && !it.lossy(lossyShare) }?.finishedAt
     val newest = runs.firstOrNull()
     val hung = newest?.takeIf { it.finishedAt == null && it.startedAt.isAfter(bootedAt) && Duration.between(it.startedAt, now) > HUNG_AFTER }
     fun health(status: HealthStatus) = SourceHealth(
         provider.id, status, streak, threshold, lastOk, newest?.startedAt, last?.items, last?.error, hung?.startedAt,
+        lastFailedRequests = last?.failedRequests?.takeIf { it > 0 }, lastRequests = last?.requests,
+        lastFailureNote = last?.failureNote, lastLossy = last?.lossy(lossyShare) == true,
     )
     if (!provider.enabled) return health(HealthStatus.OFF)
     if (!live.enabled) return health(HealthStatus.PAUSED)
     if (newest == null) return health(HealthStatus.NEW)
-    if (hung != null || streak >= threshold) return health(HealthStatus.FAILING)
+    if (hung != null) return health(HealthStatus.FAILING)
+    // The latest [threshold] runs decide which: three empty runs now are "not working" whatever came before.
+    if (streak >= threshold) return health(if (impaired.take(threshold).all { it.bad }) HealthStatus.FAILING else HealthStatus.LOSSY)
     val alive = pollerAliveAt != null && Duration.between(pollerAliveAt, now) < Duration.ofHours(2)
     val overdueAfter = expectedEvery(provider, pollInterval).multipliedBy(2).plusHours(1)
     if (alive && Duration.between(newest.startedAt, now) > overdueAfter) return health(HealthStatus.OVERDUE)
@@ -127,8 +164,40 @@ internal fun brokeLine(h: SourceHealth, tr: (String, String) -> String, ago: (In
     val why = when {
         h.status == HealthStatus.OVERDUE -> tr("not run on schedule", "no ha corrido según su horario")
         h.hungSince != null -> tr("a run started ${ago(h.hungSince)} has not finished", "una corrida iniciada ${ago(h.hungSince)} no ha terminado")
+        h.lastError != null && h.badStreak == 1 -> tr("the last run failed: ${h.lastError.take(160)}", "la última corrida falló: ${h.lastError.take(160)}")
         h.lastError != null -> tr("${h.badStreak} failed runs in a row: ${h.lastError.take(160)}", "${h.badStreak} corridas fallidas seguidas: ${h.lastError.take(160)}")
+        h.lastLossy || h.status == HealthStatus.LOSSY -> {
+            val lost = lostLine(h, tr)
+            if (h.badStreak > 1) tr("${h.badStreak} runs in a row lost requests; $lost", "${h.badStreak} corridas seguidas perdieron solicitudes; $lost")
+            else lost
+        }
+        h.badStreak == 1 -> tr("the last run returned nothing", "la última corrida no trajo resultados")
         else -> tr("${h.badStreak} runs in a row returned nothing", "${h.badStreak} corridas seguidas sin resultados")
     }
     return "${h.id}: $why ($lastOk)"
 }
+
+/** "the last lost 4 of 5 requests: HTTP 429 ×4", or the plain "the last lost requests" without counts. */
+private fun lostLine(h: SourceHealth, tr: (String, String) -> String): String {
+    val note = h.lastFailureNote?.let { ": ${failureNote(it, tr)}" }.orEmpty()
+    val failed = h.lastFailedRequests
+    val total = h.lastRequests
+    return if (failed != null && total != null) {
+        tr("the last lost $failed of $total requests$note", "la última perdió $failed de $total solicitudes$note")
+    } else {
+        tr("the last lost requests$note", "la última perdió solicitudes$note")
+    }
+}
+
+/**
+ * A stored failure note in the reader's language. The note is saved in English (`RequestCounts.note`),
+ * so the reasons PoliteHttp names are swapped here; an HTTP status reads the same in both.
+ */
+internal fun failureNote(note: String, tr: (String, String) -> String): String =
+    FAILURE_REASONS.entries.fold(note) { acc, (en, es) -> acc.replace(en, tr(en, es)) }
+
+private val FAILURE_REASONS = linkedMapOf(
+    "skipped while rate-limited" to "omitidas por límite de solicitudes",
+    "connection refused" to "conexión rechazada",
+    "timeout" to "tiempo agotado",
+)

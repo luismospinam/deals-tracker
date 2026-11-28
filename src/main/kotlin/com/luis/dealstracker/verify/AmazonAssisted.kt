@@ -57,7 +57,7 @@ fun main(args: Array<String>) {
     println("  asins   : ${asins.joinToString(", ")}")
     println("=".repeat(78))
 
-    Playwright.create().use { pw ->
+    com.luis.dealstracker.browser.playwrightForInstalledChrome().use { pw ->
         // A persistent context, not a fresh one: the whole point is that what the operator
         // does by hand carries over to later runs.
         val ctx = pw.chromium().launchPersistentContext(

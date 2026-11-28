@@ -25,7 +25,7 @@ fun main(args: Array<String>) {
     val out = File("build/amazon-probe"); out.mkdirs()
     require(SESSION.exists()) { "no saved session at ${SESSION.path} — run the probe task first" }
 
-    Playwright.create().use { pw ->
+    com.luis.dealstracker.browser.playwrightForInstalledChrome().use { pw ->
         val browser = pw.chromium().launch(
             BrowserType.LaunchOptions().setChannel("chrome").setHeadless(true),
         )

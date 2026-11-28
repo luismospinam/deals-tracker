@@ -590,8 +590,11 @@ private fun FlowContent.notificationsSection(m: ConfigModel) {
 internal fun FlowContent.healthCell(h: SourceHealth) {
     val (css, label) = when (h.status) {
         HealthStatus.OK -> "co-yes" to tr("ok", "ok")
-        HealthStatus.DEGRADED -> "co-unk" to tr("last run empty", "última corrida vacía")
+        HealthStatus.DEGRADED ->
+            if (h.lastLossy) "co-unk" to tr("last run lost requests", "última corrida perdió solicitudes")
+            else "co-unk" to tr("last run empty", "última corrida vacía")
         HealthStatus.FAILING -> "co-no" to tr("not working", "sin funcionar")
+        HealthStatus.LOSSY -> "co-no" to tr("losing requests", "perdiendo solicitudes")
         HealthStatus.OVERDUE -> "co-no" to tr("overdue", "atrasada")
         HealthStatus.PAUSED -> "dim" to tr("paused", "en pausa")
         HealthStatus.OFF -> "dim" to tr("off", "apagada")
